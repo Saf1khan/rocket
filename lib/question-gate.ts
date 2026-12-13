@@ -1,0 +1,100 @@
+export interface TranscriptTurn {
+  id: string;
+  text: string;
+  speaker: 'ME' | 'INTERVIEWER' | 'UNKNOWN';
+  timestamp: number;
+}
+
+export interface TranscriptState {
+  committedTurns: TranscriptTurn[];
+  activeTurnText: string;
+  interimText: string;
+}
+
+export interface LiveTranscriptEvent {
+  interimText?: string;
+  cumulativeTurnText?: string;
+  turnComplete?: boolean;
+  speaker?: 'ME' | 'INTERVIEWER' | 'UNKNOWN';
+}
+
+export const INITIAL_TRANSCRIPT_STATE: TranscriptState = {
+  committedTurns: [],
+  activeTurnText: '',
+  interimText: '',
+};
+
+const MAX_HISTORY_TURNS = 12;
+
+export function applySmartTranscriptEvent(
+  state: TranscriptState,
+  event: LiveTranscriptEvent,
+  now = Date.now()
+): TranscriptState {
+  let nextActive = state.activeTurnText;
+  let nextInterim = state.interimText;
+  let nextTurns = state.committedTurns;
+
+  if (typeof event.interimText === 'string') {
+    nextInterim = event.interimText.trim();
+  }
+
+  if (typeof event.cumulativeTurnText === 'string') {
+    const cleaned = event.cumulativeTurnText.trim();
+    if (cleaned) {
+      nextActive = cleaned;
+      nextInterim = '';
+    }
+  }
+
+  if (event.turnComplete) {
+    const finalText = (nextActive || nextInterim).trim();
+    if (finalText) {
+      nextTurns = [
+        ...nextTurns,
+        {
+          id: `${now}-${nextTurns.length}`,
+          text: finalText,
+          speaker: event.speaker ?? 'INTERVIEWER',
+          timestamp: now,
+        },
+      ].slice(-MAX_HISTORY_TURNS);
+    }
+    nextActive = '';
+    nextInterim = '';
+  }
+
+  return {
+    committedTurns: nextTurns,
+    activeTurnText: nextActive,
+    interimText: nextInterim,
+  };
+}
+
+const FILLER_REGEX =
+  /^(okay|ok|alright|sure|yeah|yes|no|uh[- ]?huh|got it|makes sense|thank you|thanks|cool|great|right|hello|hi|can you hear me|one second|hold on|hello one two three|testing one two)[.!?,\s]*$/i;
+
+const QUESTION_CUE_REGEX =
+  /(\?$|\b(what|why|how|when|where|which|who|tell me|walk me through|describe|explain|design|implement|build|scale|optimize|compare|difference between|could you|can you|would you|have you ever|give me an example|let's talk about)\b)/i;
+
+export function normalizeText(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function shouldTriggerAnswer(
+  utterance: string,
+  lastTriggeredUtterance = ''
+): boolean {
+  const trimmed = utterance.trim();
+  if (!trimmed) return false;
+
+  const normalized = normalizeText(trimmed);
+  if (normalized === normalizeText(lastTriggeredUtterance)) return false;
+  if (FILLER_REGEX.test(trimmed)) return false;
+
+  const wordCount = normalized.split(' ').filter(Boolean).length;
+  if (trimmed.endsWith('?') && wordCount >= 3) return true;
+  if (QUESTION_CUE_REGEX.test(trimmed) && wordCount >= 3) return true;
+
+  return wordCount >= 7;
+}

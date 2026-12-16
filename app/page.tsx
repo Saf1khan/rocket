@@ -6,6 +6,9 @@ import { extractCustomVocabulary } from '@/lib/prompts';
 import {
   INITIAL_TRANSCRIPT_STATE,
   applySmartTranscriptEvent,
+  extractLatestQuestion,
+  getTriggerDelayMs,
+  isSelfEchoOfAnswer,
   shouldTriggerAnswer,
   type TranscriptState,
 } from '@/lib/question-gate';
@@ -309,6 +312,10 @@ export default function RocketCopilotApp() {
   const transcriptRef = useRef(transcript);
   const activeSessionRef = useRef<InterviewSession | undefined>(undefined);
   const speakerVotesRef = useRef<Array<'ME' | 'INTERVIEWER'>>([]);
+  const latestDisplayedAnswerRef = useRef('');
+  const qaCardsRef = useRef<QaCard[]>([]);
+  const lastVoiceMsRef = useRef(0);
+  const answersScrollRef = useRef<HTMLDivElement | null>(null);
 
   const activeSession = workspace.sessions.find((s) => s.id === activeSessionId);
 
@@ -327,6 +334,12 @@ export default function RocketCopilotApp() {
   useEffect(() => {
     activeSessionRef.current = activeSession;
   }, [activeSession]);
+
+  useEffect(() => {
+    qaCardsRef.current = qaCards;
+    latestDisplayedAnswerRef.current =
+      streamingCard?.answer || qaCards[0]?.answer || '';
+  }, [streamingCard?.answer, qaCards]);
 
   const transcriberRef = useRef<GeminiLiveTranscriber | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -366,10 +379,10 @@ export default function RocketCopilotApp() {
   };
 
   const getCurrentTurnSpeaker = useCallback((): 'ME' | 'INTERVIEWER' => {
-    const votes = speakerVotesRef.current;
-    if (votes.length === 0) return 'INTERVIEWER';
-    const meCount = votes.filter((v) => v === 'ME').length;
-    return meCount / votes.length >= 0.55 ? 'ME' : 'INTERVIEWER';
+    const recentVotes = speakerVotesRef.current.slice(-8);
+    if (recentVotes.length === 0) return 'INTERVIEWER';
+    const meCount = recentVotes.filter((v) => v === 'ME').length;
+    return meCount / recentVotes.length >= 0.6 ? 'ME' : 'INTERVIEWER';
   }, []);
 
   const triggerAnswer = useCallback(
@@ -403,9 +416,18 @@ export default function RocketCopilotApp() {
         timestamp: Date.now(),
       });
       setAnswerMeta('Generating...');
+      answersScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (ws.byokKey.trim()) headers['x-gemini-key'] = ws.byokKey.trim();
+
+      const recentQaHistory = qaCardsRef.current
+        .slice(0, 2)
+        .reverse()
+        .flatMap((c) => [
+          { text: `[INTERVIEWER] ${c.question}` },
+          { text: `[SUGGESTED_ANSWER] ${c.answer}` },
+        ]);
 
       try {
         const res = await fetch('/api/answer', {
@@ -414,9 +436,12 @@ export default function RocketCopilotApp() {
           signal: controller.signal,
           body: JSON.stringify({
             question: cleanQ,
-            history: transcriptRef.current.committedTurns.map((t) => ({
-              text: `[${t.speaker}] ${t.text}`,
-            })),
+            history: [
+              ...transcriptRef.current.committedTurns.slice(-6).map((t) => ({
+                text: `[${t.speaker}] ${t.text}`,
+              })),
+              ...recentQaHistory,
+            ],
             resume: resume?.content || '',
             documents: doc?.content || '',
             jobDescription: sess?.jobDescription || '',
@@ -498,16 +523,23 @@ export default function RocketCopilotApp() {
     const liveText = transcript.activeTurnText || transcript.interimText || '';
     if (!liveText) return;
 
+    const focusedCandidate = extractLatestQuestion(liveText);
+    const delayMs = getTriggerDelayMs(focusedCandidate);
+
     debounceTimerRef.current = setTimeout(() => {
       const turnSpeaker = getCurrentTurnSpeaker();
       if (turnSpeaker === 'ME' && workspaceRef.current.voiceProfile && !captureTabAudio) {
         setAnswerMeta('Your voice detected — skipped');
         return;
       }
-      if (shouldTriggerAnswer(liveText, lastTriggeredRef.current)) {
-        triggerAnswer(liveText);
+      if (isSelfEchoOfAnswer(focusedCandidate, latestDisplayedAnswerRef.current)) {
+        setAnswerMeta('Reading aloud — skipped');
+        return;
       }
-    }, 1050);
+      if (shouldTriggerAnswer(focusedCandidate, lastTriggeredRef.current)) {
+        triggerAnswer(focusedCandidate);
+      }
+    }, delayMs);
 
     return () => {
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -590,7 +622,11 @@ export default function RocketCopilotApp() {
         {
           onStatusChange: (nextStatus, detail) => {
             setStatus(nextStatus);
-            if (detail) setStatusNote(detail);
+            if (nextStatus === 'listening') {
+              setStatusNote('');
+            } else if (detail !== undefined) {
+              setStatusNote(detail);
+            }
           },
           onTranscript: (evt) => {
             const turnSpeaker = getCurrentTurnSpeaker();
@@ -603,14 +639,16 @@ export default function RocketCopilotApp() {
                 transcriptRef.current.activeTurnText ||
                 transcriptRef.current.interimText ||
                 '';
+              const focusedQ = extractLatestQuestion(latestDone);
               if (
-                latestDone &&
+                focusedQ &&
                 sess?.autoAnswer &&
                 !pausedRef.current &&
                 (turnSpeaker !== 'ME' || !ws.voiceProfile || captureTabAudio) &&
-                shouldTriggerAnswer(latestDone, lastTriggeredRef.current)
+                !isSelfEchoOfAnswer(focusedQ, latestDisplayedAnswerRef.current) &&
+                shouldTriggerAnswer(focusedQ, lastTriggeredRef.current)
               ) {
-                triggerAnswer(latestDone);
+                triggerAnswer(focusedQ);
               }
               speakerVotesRef.current = [];
             }
@@ -625,6 +663,16 @@ export default function RocketCopilotApp() {
         e: MessageEvent<{ pcm: ArrayBuffer; rms: number }>
       ) => {
         setMicLevel(Math.min(1, e.data.rms * 6));
+        const now = Date.now();
+        const isVadActive = e.data.rms >= 0.012;
+        if (isVadActive) {
+          lastVoiceMsRef.current = now;
+        }
+        const withinHangover = now - lastVoiceMsRef.current <= 600;
+        if (!isVadActive && !withinHangover) {
+          return;
+        }
+
         const pcmInt16 = new Int16Array(e.data.pcm);
         const cls = classifySpeakerChunk(
           pcmInt16,
@@ -927,11 +975,82 @@ export default function RocketCopilotApp() {
           </div>
         </header>
 
-        <main className="mx-auto grid w-full max-w-6xl flex-1 gap-4 p-4 pb-36 lg:grid-cols-12">
-          <section className="flex flex-col rounded-2xl border border-white/12 bg-[#1b1529]/75 p-4 shadow-[0_14px_36px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-xl lg:col-span-4">
-            <div className="mb-3 flex items-center justify-between">
+        <main className="mx-auto grid w-full max-w-6xl flex-1 gap-3 p-3 pb-36 sm:p-4 lg:grid-cols-12 lg:gap-4">
+          {/* Primary Larger Panel: AI Teleprompter Answers (Top on mobile, Right 8 cols on desktop) */}
+          <section
+            ref={answersScrollRef}
+            className="order-1 flex flex-col gap-3 overflow-y-auto lg:order-2 lg:col-span-8 lg:max-h-[calc(100dvh-11rem)]"
+          >
+            <div className="flex items-center justify-between px-1">
               <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                Live Transcript
+                AI Answers
+              </span>
+              <span className="text-xs text-zinc-400">{answerMeta}</span>
+            </div>
+
+            {statusNote && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-xs ${
+                  status === 'reconnecting'
+                    ? 'border-amber-400/40 bg-amber-950/50 text-amber-200'
+                    : 'border-red-500/40 bg-red-950/60 text-red-200'
+                }`}
+              >
+                {statusNote}
+              </div>
+            )}
+
+            {streamingCard && (
+              <div className="rounded-2xl border border-[#c9f24a]/50 bg-[#1b1529]/95 p-4 shadow-[0_0_32px_rgba(201,242,74,0.14),inset_0_1px_0_rgba(255,255,255,0.14)] backdrop-blur-xl sm:p-6">
+                <div className="mb-3 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
+                  <p className="line-clamp-2 text-xs font-medium text-[#c9f24a]/90">
+                    Q: {streamingCard.question}
+                  </p>
+                  <span className="shrink-0 animate-pulse rounded-full bg-[#c9f24a]/15 px-2 py-0.5 text-[11px] font-medium text-[#c9f24a]">
+                    Live
+                  </span>
+                </div>
+                {streamingCard.answer ? (
+                  <FormattedAnswer text={streamingCard.answer} />
+                ) : (
+                  <p className="text-base text-zinc-400">Thinking...</p>
+                )}
+              </div>
+            )}
+
+            {qaCards.map((card, idx) => (
+              <div
+                key={card.id}
+                className={`rounded-2xl border p-4 backdrop-blur-xl sm:p-6 ${
+                  idx === 0 && !streamingCard
+                    ? 'border-[#c9f24a]/35 bg-[#1b1529]/90 shadow-[0_12px_36px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.12)]'
+                    : 'border-white/10 bg-[#1b1529]/60 opacity-85'
+                }`}
+              >
+                <div className="mb-3 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
+                  <p className="line-clamp-2 text-xs font-medium text-emerald-300/90">
+                    Q: {card.question}
+                  </p>
+                  <span className="shrink-0 text-[10px] text-zinc-500">
+                    {card.modelUsed}
+                  </span>
+                </div>
+                <FormattedAnswer text={card.answer} />
+              </div>
+            ))}
+
+            {!streamingCard && qaCards.length === 0 && (
+              <div className="flex min-h-[42dvh] flex-1 items-center justify-center rounded-2xl border border-dashed border-white/15 bg-[#0c0814]/45 p-8 text-center text-sm text-zinc-400">
+                Ready for {activeSession.company}. Tap <strong>Start Listening</strong> below—answers appear here automatically.
+              </div>
+            )}
+          </section>
+
+          {/* Compact Secondary Panel: Live Transcript (Compact strip on mobile, Left 4 cols on desktop) */}
+          <section className="order-2 flex flex-col rounded-2xl border border-white/10 bg-[#1b1529]/65 p-3 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-xl lg:order-1 lg:col-span-4 lg:p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Live Hearing
               </span>
               <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
                 <div
@@ -941,15 +1060,9 @@ export default function RocketCopilotApp() {
               </div>
             </div>
 
-            {statusNote && (
-              <div className="mb-2 rounded-xl border border-red-500/40 bg-red-950/60 px-3 py-2 text-xs text-red-200">
-                {statusNote}
-              </div>
-            )}
-
-            <div className="max-h-60 flex-1 space-y-2 overflow-y-auto text-sm lg:max-h-[65vh]">
+            <div className="max-h-24 flex-1 space-y-1.5 overflow-y-auto text-xs lg:max-h-[65vh]">
               {currentLive && (
-                <div className="rounded-xl border border-[#c9f24a]/35 bg-[#c9f24a]/10 p-2.5 text-zinc-100">
+                <div className="rounded-xl border border-[#c9f24a]/30 bg-[#c9f24a]/10 p-2 text-zinc-100">
                   <span className="mr-1.5 text-[10px] font-bold uppercase text-[#c9f24a]">
                     {detectedSpeaker === 'ME' ? 'You' : 'Live'}
                   </span>
@@ -960,7 +1073,7 @@ export default function RocketCopilotApp() {
               {[...transcript.committedTurns].reverse().map((turn) => (
                 <div
                   key={turn.id}
-                  className={`rounded-xl p-2.5 text-xs ${
+                  className={`rounded-xl p-2 text-xs ${
                     turn.speaker === 'ME'
                       ? 'border border-sky-400/20 bg-sky-950/35 text-sky-200'
                       : 'border border-white/10 bg-[#0c0814]/80 text-zinc-300'
@@ -974,60 +1087,11 @@ export default function RocketCopilotApp() {
               ))}
 
               {!currentLive && transcript.committedTurns.length === 0 && (
-                <p className="text-xs text-zinc-400">
-                  Tap <strong>Start Listening</strong> below. Interviewer questions stream answers
-                  automatically on the right.
+                <p className="text-xs text-zinc-500">
+                  Waiting for speech...
                 </p>
               )}
             </div>
-          </section>
-
-          <section className="flex flex-col gap-3 lg:col-span-8">
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                AI Teleprompter Answers
-              </span>
-              <span className="text-xs text-zinc-400">{answerMeta}</span>
-            </div>
-
-            {streamingCard && (
-              <div className="rounded-2xl border border-[#c9f24a]/45 bg-[#1b1529]/90 p-5 shadow-[0_0_32px_rgba(201,242,74,0.12),inset_0_1px_0_rgba(255,255,255,0.14)] backdrop-blur-xl">
-                <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-2">
-                  <span className="text-xs font-semibold text-[#c9f24a]">
-                    Q: {streamingCard.question}
-                  </span>
-                  <span className="animate-pulse text-xs text-[#c9f24a]">
-                    Streaming...
-                  </span>
-                </div>
-                {streamingCard.answer ? (
-                  <FormattedAnswer text={streamingCard.answer} />
-                ) : (
-                  <p className="text-sm text-zinc-400">Preparing bullets...</p>
-                )}
-              </div>
-            )}
-
-            {qaCards.map((card) => (
-              <div
-                key={card.id}
-                className="rounded-2xl border border-white/12 bg-[#1b1529]/75 p-5 shadow-[0_12px_32px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-xl"
-              >
-                <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-2">
-                  <span className="text-xs font-semibold text-emerald-300">
-                    Q: {card.question}
-                  </span>
-                  <span className="text-[11px] text-zinc-400">{card.modelUsed}</span>
-                </div>
-                <FormattedAnswer text={card.answer} />
-              </div>
-            ))}
-
-            {!streamingCard && qaCards.length === 0 && (
-              <div className="flex flex-1 items-center justify-center rounded-2xl border border-dashed border-white/15 bg-[#0c0814]/45 p-8 text-center text-sm text-zinc-400">
-                Ready for {activeSession.company}. Tap <strong>Start Listening</strong> below.
-              </div>
-            )}
           </section>
         </main>
 

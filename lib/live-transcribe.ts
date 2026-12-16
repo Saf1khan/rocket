@@ -84,12 +84,17 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 const SESSION_REFRESH_MS = 8 * 60 * 1000 + 45 * 1000;
+const MAX_TRANSIENT_RETRIES = 5;
+const TRANSIENT_CLOSE_CODES = new Set([1001, 1006, 1011, 1012, 1013]);
 
 export class GeminiLiveTranscriber {
   private ws: WebSocket | null = null;
   private isReady = false;
   private stopped = false;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryCount = 0;
+  private fallbackRec: { stop: () => void } | null = null;
   private customVocabulary: string[];
   private byokKey?: string;
   private callbacks: LiveSessionCallbacks;
@@ -106,7 +111,131 @@ export class GeminiLiveTranscriber {
 
   async start(): Promise<void> {
     this.stopped = false;
+    this.retryCount = 0;
     await this.connect(false);
+  }
+
+  private startBrowserFallback(reason: string): boolean {
+    if (this.stopped || typeof window === 'undefined') return false;
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((e: {
+          resultIndex: number;
+          results: ArrayLike<{
+            isFinal: boolean;
+            0: { transcript: string };
+          }>;
+        }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((e: {
+          resultIndex: number;
+          results: ArrayLike<{
+            isFinal: boolean;
+            0: { transcript: string };
+          }>;
+        }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) return false;
+
+    try {
+      const rec = new SpeechRec();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = 'en-US';
+
+      rec.onresult = (evt) => {
+        let interim = '';
+        let finalText = '';
+        for (let i = evt.resultIndex; i < evt.results.length; i++) {
+          const res = evt.results[i];
+          const text = res[0]?.transcript || '';
+          if (res.isFinal) {
+            finalText += `${text} `;
+          } else {
+            interim += `${text} `;
+          }
+        }
+        if (interim.trim()) {
+          this.callbacks.onTranscript({ interimText: interim.trim() });
+        }
+        if (finalText.trim()) {
+          this.callbacks.onTranscript({
+            cumulativeTurnText: finalText.trim(),
+            turnComplete: true,
+          });
+        }
+      };
+
+      rec.onerror = () => {
+        // ignore transient browser speech errors
+      };
+
+      rec.onend = () => {
+        if (!this.stopped && this.fallbackRec === rec) {
+          try {
+            rec.start();
+          } catch {
+            // ignore restart errors
+          }
+        }
+      };
+
+      rec.start();
+      this.fallbackRec = rec;
+      this.callbacks.onStatusChange(
+        'listening',
+        `Gemini Live busy (${reason}) — switched to Browser Speech backup`
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private scheduleRetry(reason: string) {
+    if (this.stopped) return;
+    if (this.retryCount >= MAX_TRANSIENT_RETRIES) {
+      if (!this.startBrowserFallback(reason)) {
+        this.callbacks.onStatusChange('error', reason);
+      }
+      return;
+    }
+
+    const delayMs = Math.min(8000, 1000 * Math.pow(2, this.retryCount));
+    this.retryCount += 1;
+    this.callbacks.onStatusChange(
+      'reconnecting',
+      `Temporary model/network spike — reconnecting (${this.retryCount}/${MAX_TRANSIENT_RETRIES})...`
+    );
+
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      if (!this.stopped) {
+        this.connect(true).catch((err) => {
+          this.scheduleRetry(
+            err instanceof Error ? err.message : 'Reconnect failed'
+          );
+        });
+      }
+    }, delayMs);
   }
 
   private async connect(isReconnect: boolean): Promise<void> {
@@ -147,7 +276,8 @@ export class GeminiLiveTranscriber {
 
         if (parsed.setupComplete) {
           this.isReady = true;
-          this.callbacks.onStatusChange('listening');
+          this.retryCount = 0;
+          this.callbacks.onStatusChange('listening', '');
           if (previousWs && previousWs !== nextWs) {
             try {
               previousWs.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
@@ -174,17 +304,23 @@ export class GeminiLiveTranscriber {
     };
 
     nextWs.onerror = () => {
-      if (!this.stopped) {
-        this.callbacks.onStatusChange('error', 'WebSocket connection error');
+      if (!this.stopped && this.ws === nextWs) {
+        this.callbacks.onStatusChange('reconnecting', 'WebSocket hiccup — retrying...');
       }
     };
 
     nextWs.onclose = (evt) => {
-      if (!this.stopped && this.ws === nextWs && evt.code !== 1000) {
-        this.callbacks.onStatusChange(
-          'error',
-          `Live stream closed (${evt.code}${evt.reason ? `: ${evt.reason}` : ''})`
-        );
+      if (this.stopped || this.ws !== nextWs || evt.code === 1000) return;
+
+      const reason = `Live stream closed (${evt.code}${evt.reason ? `: ${evt.reason}` : ''})`;
+      const isTransient =
+        TRANSIENT_CLOSE_CODES.has(evt.code) ||
+        /high demand|unavailable|try again|overloaded/i.test(evt.reason || '');
+
+      if (isTransient) {
+        this.scheduleRetry(reason);
+      } else {
+        this.callbacks.onStatusChange('error', reason);
       }
     };
   }
@@ -194,8 +330,7 @@ export class GeminiLiveTranscriber {
     this.refreshTimer = setTimeout(() => {
       if (!this.stopped) {
         this.connect(true).catch((err) => {
-          this.callbacks.onStatusChange(
-            'error',
+          this.scheduleRetry(
             err instanceof Error ? err.message : 'Reconnect failed'
           );
         });
@@ -224,6 +359,18 @@ export class GeminiLiveTranscriber {
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.fallbackRec) {
+      try {
+        this.fallbackRec.stop();
+      } catch {
+        // ignore
+      }
+      this.fallbackRec = null;
     }
     if (this.ws) {
       try {

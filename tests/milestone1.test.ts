@@ -79,7 +79,7 @@ describe('buildTeleprompterSystemPrompt', () => {
       jobDescription: 'Senior Backend Engineer',
     });
     expect(prompt).toContain('[SKIP]');
-    expect(prompt).toContain('**Say first:**');
+    expect(prompt).toContain('senior engineer');
     expect(prompt).toContain('5 years Node.js and Kafka');
     expect(prompt).toContain('Senior Backend Engineer');
   });

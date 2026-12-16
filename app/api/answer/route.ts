@@ -19,9 +19,16 @@ interface AnswerRequestBody {
   imageMimeType?: string;
 }
 
-function isRateLimitError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('429') || msg.toLowerCase().includes('resource_exhausted');
+function isTransientOrRateLimitError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded')
+  );
 }
 
 export async function POST(request: Request) {
@@ -103,8 +110,12 @@ export async function POST(request: Request) {
         },
       });
     } catch (err) {
-      if (activeModel !== 'gemini-3.5-flash-lite' && isRateLimitError(err)) {
-        activeModel = 'gemini-3.5-flash-lite';
+      if (isTransientOrRateLimitError(err)) {
+        if (activeModel !== 'gemini-3.5-flash-lite') {
+          activeModel = 'gemini-3.5-flash-lite';
+        } else {
+          await new Promise((r) => setTimeout(r, 600));
+        }
         streamResult = await ai.models.generateContentStream({
           model: activeModel,
           contents: [{ role: 'user', parts }],

@@ -81,6 +81,54 @@ export function normalizeText(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+const ECHO_STOP_WORDS = new Set([
+  'the', 'a', 'an', 'is', 'are', 'to', 'of', 'and', 'or', 'in', 'on', 'for',
+  'with', 'that', 'this', 'it', 'we', 'i', 'you', 'can', 'would', 'if', 'so',
+]);
+
+export function isSelfEchoOfAnswer(
+  utterance: string,
+  displayedAnswer: string
+): boolean {
+  const cleanU = normalizeText(utterance).replace(/[^a-z0-9\s]/g, '');
+  const cleanA = normalizeText(displayedAnswer).replace(/[^a-z0-9\s]/g, '');
+  if (!cleanU || !cleanA) return false;
+
+  const uWords = cleanU
+    .split(' ')
+    .filter((w) => w.length > 2 && !ECHO_STOP_WORDS.has(w));
+  if (uWords.length < 4) return false;
+
+  const answerWordSet = new Set(cleanA.split(' ').filter(Boolean));
+  let matched = 0;
+  for (const w of uWords) {
+    if (answerWordSet.has(w)) matched++;
+  }
+  return matched / uWords.length >= 0.65;
+}
+
+export function extractLatestQuestion(utterance: string): string {
+  const trimmed = utterance.trim();
+  if (!trimmed) return '';
+
+  const sentences = trimmed
+    .split(/(?<=[.?!])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (sentences.length <= 1) return trimmed;
+
+  for (let i = sentences.length - 1; i >= 0; i--) {
+    const s = sentences[i];
+    if (s.endsWith('?') || QUESTION_CUE_REGEX.test(s)) {
+      const prev = i > 0 && sentences[i - 1].length <= 60 ? `${sentences[i - 1]} ` : '';
+      return `${prev}${s}`.trim();
+    }
+  }
+
+  return sentences.slice(-2).join(' ').trim();
+}
+
 export function shouldTriggerAnswer(
   utterance: string,
   lastTriggeredUtterance = ''
@@ -97,4 +145,12 @@ export function shouldTriggerAnswer(
   if (QUESTION_CUE_REGEX.test(trimmed) && wordCount >= 3) return true;
 
   return wordCount >= 7;
+}
+
+export function getTriggerDelayMs(utterance: string): number {
+  const trimmed = utterance.trim();
+  if (!trimmed) return 700;
+  if (trimmed.endsWith('?')) return 380;
+  if (QUESTION_CUE_REGEX.test(trimmed)) return 550;
+  return 750;
 }

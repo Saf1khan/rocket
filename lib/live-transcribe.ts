@@ -93,6 +93,9 @@ export class GeminiLiveTranscriber {
   private stopped = false;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastServerMsgMs = 0;
+  private lastAudioSentMs = 0;
   private retryCount = 0;
   private fallbackRec: { stop: () => void } | null = null;
   private customVocabulary: string[];
@@ -277,6 +280,7 @@ export class GeminiLiveTranscriber {
         if (parsed.setupComplete) {
           this.isReady = true;
           this.retryCount = 0;
+          this.lastServerMsgMs = Date.now();
           this.callbacks.onStatusChange('listening', '');
           if (previousWs && previousWs !== nextWs) {
             try {
@@ -287,8 +291,11 @@ export class GeminiLiveTranscriber {
             }
           }
           this.scheduleRefresh();
+          this.startWatchdog();
           return;
         }
+
+        this.lastServerMsgMs = Date.now();
 
         if (parsed.goAway && !this.stopped) {
           await this.connect(true);
@@ -325,6 +332,27 @@ export class GeminiLiveTranscriber {
     };
   }
 
+  private startWatchdog() {
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = setInterval(() => {
+      if (this.stopped || !this.isReady) return;
+      const now = Date.now();
+      // If we actively sent speech in the last 15s but heard nothing from server for >45s, socket is stale.
+      if (
+        this.lastAudioSentMs > 0 &&
+        now - this.lastAudioSentMs < 15_000 &&
+        now - this.lastServerMsgMs > 45_000
+      ) {
+        this.lastServerMsgMs = now;
+        this.connect(true).catch((err) => {
+          this.scheduleRetry(
+            err instanceof Error ? err.message : 'Watchdog reconnect failed'
+          );
+        });
+      }
+    }, 10_000);
+  }
+
   private scheduleRefresh() {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = setTimeout(() => {
@@ -340,6 +368,7 @@ export class GeminiLiveTranscriber {
 
   sendPcmChunk(pcmBuffer: ArrayBuffer) {
     if (!this.ws || !this.isReady || this.ws.readyState !== WebSocket.OPEN) return;
+    this.lastAudioSentMs = Date.now();
 
     this.ws.send(
       JSON.stringify({
@@ -363,6 +392,10 @@ export class GeminiLiveTranscriber {
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
+    }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
     if (this.fallbackRec) {
       try {

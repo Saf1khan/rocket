@@ -137,7 +137,15 @@ export function shouldTriggerAnswer(
   if (!trimmed) return false;
 
   const normalized = normalizeText(trimmed);
-  if (normalized === normalizeText(lastTriggeredUtterance)) return false;
+  const prevNormalized = normalizeText(lastTriggeredUtterance);
+  if (normalized === prevNormalized) return false;
+  if (
+    prevNormalized &&
+    normalized.startsWith(prevNormalized) &&
+    normalized.slice(prevNormalized.length).trim().split(' ').filter(Boolean).length <= 3
+  ) {
+    return false;
+  }
   if (FILLER_REGEX.test(trimmed)) return false;
 
   const wordCount = normalized.split(' ').filter(Boolean).length;

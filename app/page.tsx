@@ -345,6 +345,7 @@ export default function RocketCopilotApp() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const streamsRef = useRef<MediaStream[]>([]);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const visibilityHandlerRef = useRef<(() => void) | null>(null);
   const answerAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTriggeredRef = useRef('');
@@ -561,6 +562,11 @@ export default function RocketCopilotApp() {
     streamsRef.current = [];
     setMicLevel(0);
 
+    if (visibilityHandlerRef.current) {
+      document.removeEventListener('visibilitychange', visibilityHandlerRef.current);
+      visibilityHandlerRef.current = null;
+    }
+
     if (wakeLockRef.current) {
       wakeLockRef.current.release().catch(() => {});
       wakeLockRef.current = null;
@@ -596,6 +602,19 @@ export default function RocketCopilotApp() {
 
       const audioCtx = new AudioContext();
       audioCtxRef.current = audioCtx;
+      audioCtx.onstatechange = () => {
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      };
+
+      const micTrack = micStream.getAudioTracks()[0];
+      if (micTrack) {
+        micTrack.onended = () => {
+          setStatusNote('Microphone disconnected by OS — tap Start Listening to resume');
+        };
+      }
+
       await audioCtx.audioWorklet.addModule('/pcm-processor.js');
 
       const workletNode = new AudioWorkletNode(audioCtx, 'pcm-processor');
@@ -699,6 +718,24 @@ export default function RocketCopilotApp() {
           })
           .catch(() => {});
       }
+
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') {
+          if (audioCtxRef.current?.state === 'suspended') {
+            audioCtxRef.current.resume().catch(() => {});
+          }
+          if ('wakeLock' in navigator && !wakeLockRef.current) {
+            navigator.wakeLock
+              .request('screen')
+              .then((sentinel) => {
+                wakeLockRef.current = sentinel;
+              })
+              .catch(() => {});
+          }
+        }
+      };
+      visibilityHandlerRef.current = onVisibilityChange;
+      document.addEventListener('visibilitychange', onVisibilityChange);
     } catch (err) {
       stopSession();
       setStatus('error');

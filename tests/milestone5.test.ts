@@ -3,6 +3,7 @@ import {
   extractLatestQuestion,
   getTriggerDelayMs,
   isSelfEchoOfAnswer,
+  shouldTriggerAnswer,
 } from '@/lib/question-gate';
 
 describe('self-echo suppression and latest question extraction', () => {
@@ -30,5 +31,20 @@ describe('self-echo suppression and latest question extraction', () => {
     expect(getTriggerDelayMs('How would you scale Redis?')).toBe(380);
     expect(getTriggerDelayMs('Design a distributed rate limiter')).toBe(550);
     expect(getTriggerDelayMs('Let us talk about our backend architecture today')).toBe(750);
+  });
+
+  it('avoids re-firing on minor 1-3 word trailing extensions of the same question', () => {
+    expect(
+      shouldTriggerAnswer(
+        'How would you design a rate limiter in Redis?',
+        'How would you design a rate limiter'
+      )
+    ).toBe(false);
+    expect(
+      shouldTriggerAnswer(
+        'How would you design a distributed rate limiter with sliding window?',
+        'How would you design a rate limiter'
+      )
+    ).toBe(true);
   });
 });

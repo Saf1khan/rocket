@@ -97,25 +97,11 @@ export async function POST(request: Request) {
     parts.push({ text: promptText });
 
     let activeModel = requestedModel;
-    let streamResult: AsyncIterable<{ text?: string }>;
+    let streamResult: AsyncIterable<{ text?: string }> | null = null;
+    let lastErr: unknown = null;
 
-    try {
-      streamResult = await ai.models.generateContentStream({
-        model: activeModel,
-        contents: [{ role: 'user', parts }],
-        config: {
-          systemInstruction,
-          temperature: 0.3,
-          maxOutputTokens: body.responseStyle === 'detailed' ? 700 : 450,
-        },
-      });
-    } catch (err) {
-      if (isTransientOrRateLimitError(err)) {
-        if (activeModel !== 'gemini-3.5-flash-lite') {
-          activeModel = 'gemini-3.5-flash-lite';
-        } else {
-          await new Promise((r) => setTimeout(r, 600));
-        }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
         streamResult = await ai.models.generateContentStream({
           model: activeModel,
           contents: [{ role: 'user', parts }],
@@ -125,9 +111,22 @@ export async function POST(request: Request) {
             maxOutputTokens: body.responseStyle === 'detailed' ? 700 : 450,
           },
         });
-      } else {
-        throw err;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientOrRateLimitError(err) || attempt === 2) {
+          throw err;
+        }
+        if (activeModel !== 'gemini-3.5-flash-lite') {
+          activeModel = 'gemini-3.5-flash-lite';
+        } else {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 700 : 1500));
+        }
       }
+    }
+
+    if (!streamResult) {
+      throw lastErr instanceof Error ? lastErr : new Error('Answer stream unavailable');
     }
 
     const encoder = new TextEncoder();

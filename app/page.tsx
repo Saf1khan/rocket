@@ -276,7 +276,7 @@ export default function RocketCopilotApp() {
   const [formJd, setFormJd] = useState('');
   const [formResumeId, setFormResumeId] = useState('');
   const [formDocId, setFormDocId] = useState('');
-  const [formModel, setFormModel] = useState<'gemini-3.5-flash-lite' | 'gemini-3.8-flash'>('gemini-3.5-flash-lite');
+  const [formModel, setFormModel] = useState<'gemini-3.5-flash-lite' | 'gemini-flash-lite-latest' | 'gemini-3.8-flash'>('gemini-3.5-flash-lite');
   const [formStyle, setFormStyle] = useState<ResponseStyle>('concise');
   const [formAutoAnswer, setFormAutoAnswer] = useState(true);
 
@@ -349,6 +349,8 @@ export default function RocketCopilotApp() {
   const answerAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTriggeredRef = useRef('');
+  const lastAutoAnswerMsRef = useRef(0);
+  const isStreamingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
@@ -393,9 +395,15 @@ export default function RocketCopilotApp() {
     ) => {
       const cleanQ = questionText.trim();
       if (!cleanQ && !opts?.imageBase64) return;
-      if (!opts?.force && pausedRef.current) return;
+      if (!opts?.force) {
+        if (pausedRef.current) return;
+        if (isStreamingRef.current) return;
+        if (Date.now() - lastAutoAnswerMsRef.current < 10_000) return;
+        lastAutoAnswerMsRef.current = Date.now();
+      }
 
       lastTriggeredRef.current = cleanQ;
+      isStreamingRef.current = true;
 
       if (answerAbortRef.current) {
         answerAbortRef.current.abort();
@@ -508,6 +516,7 @@ export default function RocketCopilotApp() {
         setStreamingCard(null);
         setAnswerMeta(`Error: ${err instanceof Error ? err.message : 'Answer failed'}`);
       } finally {
+        isStreamingRef.current = false;
         if (answerAbortRef.current === controller) {
           answerAbortRef.current = null;
         }
@@ -2070,13 +2079,16 @@ export default function RocketCopilotApp() {
                         value={formModel}
                         onChange={(e) =>
                           setFormModel(
-                            e.target.value as 'gemini-3.5-flash-lite' | 'gemini-3.8-flash'
+                            e.target.value as 'gemini-3.5-flash-lite' | 'gemini-flash-lite-latest' | 'gemini-3.8-flash'
                           )
                         }
                         className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-800"
                       >
                         <option value="gemini-3.5-flash-lite">
                           gemini-3.5-flash-lite (Fast · 15 RPM)
+                        </option>
+                        <option value="gemini-flash-lite-latest">
+                          gemini-flash-lite-latest (Auto Latest Lite)
                         </option>
                         <option value="gemini-3.8-flash">
                           gemini-3.8-flash (Smarter · 5 RPM)

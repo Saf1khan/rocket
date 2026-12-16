@@ -14,10 +14,13 @@ export interface ParsedLiveMessage {
   transcriptEvent?: LiveTranscriptEvent;
 }
 
-export function buildSetupMessage(customVocabulary: string[]) {
+export function buildSetupMessage(
+  customVocabulary: string[],
+  model = 'models/gemini-transcribe-live-1'
+) {
   return {
     setup: {
-      model: 'models/gemini-transcribe-live-1',
+      model,
       generationConfig: {
         responseModalities: ['TEXT'],
       },
@@ -84,8 +87,12 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 const SESSION_REFRESH_MS = 8 * 60 * 1000 + 45 * 1000;
-const MAX_TRANSIENT_RETRIES = 5;
+const MAX_TRANSIENT_RETRIES = 4;
 const TRANSIENT_CLOSE_CODES = new Set([1001, 1006, 1011, 1012, 1013]);
+const LIVE_TRANSCRIBE_MODELS = [
+  'models/gemini-transcribe-live-1',
+  'models/gemini-3.5-transcribe-live',
+];
 
 export class GeminiLiveTranscriber {
   private ws: WebSocket | null = null;
@@ -97,6 +104,7 @@ export class GeminiLiveTranscriber {
   private lastServerMsgMs = 0;
   private lastAudioSentMs = 0;
   private retryCount = 0;
+  private modelIdx = 0;
   private fallbackRec: { stop: () => void } | null = null;
   private customVocabulary: string[];
   private byokKey?: string;
@@ -222,11 +230,12 @@ export class GeminiLiveTranscriber {
       return;
     }
 
-    const delayMs = Math.min(8000, 1000 * Math.pow(2, this.retryCount));
+    const delayMs = Math.min(6000, 800 * Math.pow(2, this.retryCount));
     this.retryCount += 1;
+    this.modelIdx = (this.modelIdx + 1) % LIVE_TRANSCRIBE_MODELS.length;
     this.callbacks.onStatusChange(
       'reconnecting',
-      `Temporary model/network spike — reconnecting (${this.retryCount}/${MAX_TRANSIENT_RETRIES})...`
+      `Live model busy — switching & reconnecting (${this.retryCount}/${MAX_TRANSIENT_RETRIES})...`
     );
 
     if (this.retryTimer) clearTimeout(this.retryTimer);
@@ -268,7 +277,8 @@ export class GeminiLiveTranscriber {
     this.isReady = false;
 
     nextWs.onopen = () => {
-      nextWs.send(JSON.stringify(buildSetupMessage(this.customVocabulary)));
+      const model = LIVE_TRANSCRIBE_MODELS[this.modelIdx] ?? LIVE_TRANSCRIBE_MODELS[0];
+      nextWs.send(JSON.stringify(buildSetupMessage(this.customVocabulary, model)));
     };
 
     nextWs.onmessage = async (evt) => {

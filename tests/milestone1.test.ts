@@ -6,6 +6,7 @@ import {
 import {
   INITIAL_TRANSCRIPT_STATE,
   applySmartTranscriptEvent,
+  liveDraft,
   shouldTriggerAnswer,
 } from '@/lib/question-gate';
 
@@ -29,6 +30,17 @@ describe('extractCustomVocabulary', () => {
 });
 
 describe('applySmartTranscriptEvent (SMART cumulative replacement)', () => {
+  it('shows newer partials and retains the last preview when the turn ends', () => {
+    const first = applySmartTranscriptEvent(INITIAL_TRANSCRIPT_STATE, { cumulativeTurnText: 'How would' });
+    const next = applySmartTranscriptEvent(first, { interimText: 'How would you scale Redis?' });
+    expect(liveDraft(next)).toBe('How would you scale Redis?');
+    const done = applySmartTranscriptEvent(next, { turnComplete: true });
+    expect(done.committedTurns.at(-1)?.text).toBe(liveDraft(next));
+    expect(liveDraft(done)).toBe('');
+    const corrected = applySmartTranscriptEvent(next, { cumulativeTurnText: 'How would you scale reads?', turnComplete: true });
+    expect(corrected.committedTurns.at(-1)?.text).toBe('How would you scale reads?');
+  });
+
   it('replaces activeTurnText on cumulative updates instead of duplicating words', () => {
     let state = INITIAL_TRANSCRIPT_STATE;
     state = applySmartTranscriptEvent(state, { interimText: 'How would' });

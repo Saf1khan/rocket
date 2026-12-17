@@ -178,23 +178,24 @@ export class GeminiLiveTranscriber {
         if (this.stopped || this.fallbackRec !== rec) return;
         let interim = '';
         let finalText = '';
-        for (let i = evt.resultIndex; i < evt.results.length; i++) {
+        // Unchanged partials before resultIndex still belong to the current phrase.
+        for (let i = 0; i < evt.results.length; i++) {
           const res = evt.results[i];
           const text = res[0]?.transcript || '';
           if (res.isFinal) {
-            finalText += `${text} `;
+            if (i >= evt.resultIndex) finalText += `${text} `;
           } else {
             interim += `${text} `;
           }
-        }
-        if (interim.trim()) {
-          this.callbacks.onTranscript({ interimText: interim.trim() });
         }
         if (finalText.trim()) {
           this.callbacks.onTranscript({
             cumulativeTurnText: finalText.trim(),
             turnComplete: true,
           });
+        }
+        if (interim.trim() || !finalText.trim()) {
+          this.callbacks.onTranscript({ interimText: interim.trim() });
         }
       };
 

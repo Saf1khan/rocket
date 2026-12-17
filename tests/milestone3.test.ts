@@ -53,6 +53,16 @@ describe('voiceprint enrollment and speaker classification', () => {
     expect(res.isSpeech).toBe(false);
     expect(res.speaker).toBe('UNKNOWN');
   });
+
+  it('recognizes quiet enrolled speech without lowering enrollment quality', () => {
+    const loud = makeHarmonicVoiceChunk(130, 0.7);
+    const quiet = loud.map(value => Math.round(value / 32));
+    const profile = buildVoiceProfile([loud, loud, loud, loud]);
+    expect(buildVoiceProfile([quiet, quiet, quiet, quiet])).toBeNull();
+    expect(classifySpeakerChunk(quiet, profile).speaker).toBe('ME');
+    const other = makeHarmonicVoiceChunk(240, 0.1).map(value => Math.round(value / 32));
+    expect(classifySpeakerChunk(other, profile).speaker).toBe('INTERVIEWER');
+  });
 });
 
 describe('auto-answer question gate improvements', () => {

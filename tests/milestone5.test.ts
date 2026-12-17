@@ -28,8 +28,9 @@ describe('self-echo suppression and latest question extraction', () => {
   });
 
   it('uses low-latency adaptive trigger delays for questions vs cues', () => {
-    expect(getTriggerDelayMs('How would you scale Redis?')).toBe(380);
-    expect(getTriggerDelayMs('Design a distributed rate limiter')).toBe(550);
+    expect(getTriggerDelayMs('How would you scale Redis?')).toBe(140);
+    expect(getTriggerDelayMs('Design a distributed rate limiter')).toBe(240);
+    expect(getTriggerDelayMs('Why')).toBe(140);
     expect(getTriggerDelayMs('Let us talk about our backend architecture today')).toBe(750);
   });
 

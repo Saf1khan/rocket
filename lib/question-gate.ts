@@ -26,6 +26,11 @@ export const INITIAL_TRANSCRIPT_STATE: TranscriptState = {
 
 const MAX_HISTORY_TURNS = 12;
 
+// SMART updates are snapshots. A newer partial replaces the previous preview.
+export function liveDraft({ interimText, activeTurnText }: TranscriptState) {
+  return interimText || activeTurnText;
+}
+
 export function applySmartTranscriptEvent(
   state: TranscriptState,
   event: LiveTranscriptEvent,
@@ -48,7 +53,7 @@ export function applySmartTranscriptEvent(
   }
 
   if (event.turnComplete) {
-    const finalText = (nextActive || nextInterim).trim();
+    const finalText = (nextInterim || nextActive).trim();
     if (finalText) {
       nextTurns = [
         ...nextTurns,
@@ -190,6 +195,10 @@ export class QuestionDetector {
       }
       return { interrupt, question: '' };
     }
+    // A pause after an opening phrase is common during live transcription.
+    if (!final && /(?:\b(?:how|what|why|where|when|which) (?:do|did|can|could|would|should|will|have|are) (?:you|we|they)|\b(?:can|could|would|will) you (?:describe|compare|build|write|give|show|walk)|\b(?:a|an|the|and|or|using|between|with|your|about|for|to))\??$/i.test(candidate)) {
+      return { interrupt, question: '' };
+    }
     const focused = extractLatestQuestion(candidate);
     return { interrupt, question: shouldTriggerAnswer(focused) ? focused : '' };
   }
@@ -198,7 +207,26 @@ export class QuestionDetector {
 export function getTriggerDelayMs(utterance: string): number {
   const trimmed = utterance.trim();
   if (!trimmed) return 700;
-  if (trimmed.endsWith('?')) return 380;
-  if (QUESTION_CUE_REGEX.test(trimmed)) return 550;
+  if (trimmed.endsWith('?') || FOLLOW_UP.test(trimmed + '?')) return 140;
+  if (REQUEST.test(trimmed) || QUESTION_CUE_REGEX.test(trimmed)) return 240;
   return 750;
+}
+
+// Text stability and silence overlap. Cap the wait for noisy microphones.
+export function schedulePreview(
+  question: string,
+  lastSpeech: () => number,
+  submit: () => void
+) {
+  const delay = getTriggerDelayMs(question);
+  const deadline = performance.now() + Math.max(650, delay);
+  const quiet = delay === 140 ? 180 : 260;
+  function check() {
+    const now = performance.now();
+    const remaining = Math.min(deadline - now, lastSpeech() + quiet - now);
+    if (remaining > 0) timer = setTimeout(check, Math.ceil(remaining));
+    else submit();
+  }
+  let timer = setTimeout(check, delay);
+  return () => clearTimeout(timer);
 }

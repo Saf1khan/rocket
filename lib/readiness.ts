@@ -1,5 +1,5 @@
 import { aiFetch } from './ai-fetch';
-import { connectChannel, requestAudio, speechThreshold } from './audio-channel';
+import { connectChannel, requestAudio } from './audio-channel';
 import { GeminiLiveTranscriber } from './live-transcribe';
 import type { InterviewSession } from './sessions';
 
@@ -46,8 +46,9 @@ export function checkAudio(source: AudioSource, signal: AbortSignal, meter: (lev
       connectChannel(context, stream, level => {
         if (done) return;
         meter(level);
-        if (level >= speechThreshold * 6 && ++frames >= 4) finish();
-      }, () => {});
+      }, () => {}, () => {
+        if (!done && ++frames >= 4) finish();
+      });
     }
     listen().catch(error => {
       if (error?.name === 'NotAllowedError') {

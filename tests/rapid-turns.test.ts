@@ -6,6 +6,16 @@ it.each(['Why?', 'How?', 'Time complexity?', 'In Java?', 'Any drawbacks?'])('han
   expect(shouldTriggerAnswer(q)).toBe(true);
 });
 
+it('ignores formatting corrections while preserving meaningful changes', async () => {
+  const queue = new AnswerScheduler();
+  const run = vi.fn(async () => {});
+  await queue.submit('So what is Redis', run);
+  await queue.submit('So, what is Redis?', run);
+  expect(run).toHaveBeenCalledOnce();
+  await queue.submit('So, what is Redis Cluster?', run);
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
 it('queues distinct turns and coalesces pending corrections', async () => {
   const queue = new AnswerScheduler();
   const calls: string[] = [];

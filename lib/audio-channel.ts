@@ -1,6 +1,45 @@
 import { applySmartTranscriptEvent, INITIAL_TRANSCRIPT_STATE, type LiveTranscriptEvent, type TranscriptState } from './question-gate';
 
-export const speechThreshold = 0.012;
+// The worklet emits 100 ms frames. Keep the quiet onset locally until speech
+// starts, and never feed replayed frames into speaker voting or pause timing.
+export function createSpeechGate(
+  send: (pcm: ArrayBuffer) => void,
+  onSpeech?: (time: number, pcm: ArrayBuffer) => void
+) {
+  const pending: { pcm: ArrayBuffer; time: number }[] = [];
+  const levels: number[] = [];
+  let lastSpeech = -Infinity;
+  let floor = 0.003;
+
+  return (pcm: ArrayBuffer, rms: number, now: number) => {
+    levels.push(rms);
+    if (levels.length > 10) levels.shift();
+    const low = Math.min(...levels);
+    // Learn steady background hum even when it initially opens the gate.
+    // Avoid learning the peaks of varying speech as room noise.
+    if (levels.length === 10 && Math.max(...levels) <= low * 1.25) {
+      floor = low;
+    } else if (rms < floor) {
+      floor += (rms - floor) * 0.35;
+    }
+    const threshold = Math.min(0.025, Math.max(0.003, floor * 2));
+    const speech = rms >= threshold;
+    if (speech) {
+      lastSpeech = now;
+      for (const frame of pending) {
+        if (now - frame.time <= 400) send(frame.pcm);
+      }
+      pending.length = 0;
+    }
+    if (now - lastSpeech <= 600) {
+      send(pcm);
+      if (speech) onSpeech?.(now, pcm);
+    } else {
+      pending.push({ pcm, time: now });
+      if (pending.length > 3) pending.shift();
+    }
+  };
+}
 
 export async function requestAudio(source: 'mic' | 'tab'): Promise<MediaStream> {
   const devices = navigator.mediaDevices;
@@ -48,16 +87,15 @@ export function connectChannel(
   context: AudioContext,
   stream: MediaStream,
   level: (value: number) => void,
-  send: (pcm: ArrayBuffer) => void
+  send: (pcm: ArrayBuffer) => void,
+  onSpeech?: (time: number, pcm: ArrayBuffer) => void
 ) {
   const node = new AudioWorkletNode(context, 'pcm-processor');
-  let lastSpeech = -Infinity;
+  const processFrame = createSpeechGate(send, onSpeech);
   node.port.onmessage = ({ data }: MessageEvent<{ pcm: ArrayBuffer; rms: number }>) => {
     if (context.state === 'closed') return;
     level(Math.min(1, data.rms * 6));
-    const now = performance.now();
-    if (data.rms >= speechThreshold) lastSpeech = now;
-    if (now - lastSpeech <= 600) send(data.pcm);
+    processFrame(data.pcm, data.rms, performance.now());
   };
   context.createMediaStreamSource(stream).connect(node);
 }

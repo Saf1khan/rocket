@@ -98,6 +98,8 @@ type StudioProps = {
   onStop: () => void;
   onPause: () => void;
   onExit: () => void;
+  saveText: boolean;
+  onRetention: (enabled: boolean) => void;
   onAnswer: (question: string) => void;
   onRefine: (card: QaCard, action: RefinementAction) => void;
   onSolve: (task: CodingRequest) => void;
@@ -247,13 +249,16 @@ export function InterviewStudio(p: StudioProps) {
   return (
     <div ref={root} className="flex h-dvh flex-col overflow-hidden bg-[#100e18] font-sans text-zinc-100 [color-scheme:dark] [&_button:enabled]:cursor-pointer">
       <header className="flex items-center gap-2 border-b border-white/10 px-3 py-3 sm:gap-4 sm:px-6">
-        <button className={icon} aria-label="Return to sessions" title="Sessions" onClick={p.onExit}><Icon name="back" /></button>
+        <button className={button + ' shrink-0'} aria-label="Return to sessions" title="End session and review" onClick={p.onExit}>
+          <Icon name="back" /><span className="hidden sm:inline">End &amp; review</span>
+        </button>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-sm font-semibold">{p.session.company || 'Interview'} <span className="font-normal text-zinc-400">{p.session.role}</span></h1>
           <div className="flex items-center gap-2 text-xs text-zinc-400">
             <span className={`size-2 rounded-full ${p.status === 'listening' ? 'bg-[#cef574]' : running ? 'bg-amber-300' : 'bg-zinc-500'}`} />
             <span role="status" className="capitalize">{p.status === 'idle' ? 'Ready' : p.status}</span>
             <SessionTime running={running} />
+            {p.saveText && <span className="text-amber-200" title="Saving transcript and AI answers on this device">Saving text</span>}
           </div>
         </div>
         <span className="hidden text-xs text-zinc-400 sm:block">{p.paused ? 'Auto paused' : p.session.autoAnswer ? 'Auto-answer on' : 'Manual mode'}</span>
@@ -375,6 +380,11 @@ export function InterviewStudio(p: StudioProps) {
             p.onListen();
           }} /> : panel === 'transcript' ? transcript : <div className="space-y-5 text-sm">
           <AnswerPreferences live value={preferences} onChange={p.onPreferences} />
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={p.saveText} onChange={e => p.onRetention(e.target.checked)} className="accent-[#cef574]" />
+            Save transcript and AI answers
+          </label>
+          <p className="text-xs text-zinc-400">Enable with everyone’s permission. Only new text is kept on this device. Turning this off discards captured text for this run. Return to sessions to save your review.</p>
           <p className="text-xs text-zinc-400">Changes apply to the next answer and save for this session.</p>
           <label className="flex items-center gap-2">
             <input type="checkbox" disabled={running} checked={p.tabAudio} className="accent-[#cef574]" onChange={e => p.onTabAudio(e.target.checked)} />

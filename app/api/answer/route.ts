@@ -1,4 +1,5 @@
 import { GoogleGenAI, type Part } from '@google/genai';
+import { reserveGemini } from '@/lib/server-usage';
 import { buildTeleprompterSystemPrompt } from '@/lib/prompts';
 import { readProfile } from '@/lib/candidate-profile';
 import { selectStrategy } from '@/lib/answer-strategy';
@@ -43,16 +44,6 @@ function isTransientOrRateLimitError(err: unknown): boolean {
 
 export async function POST(request: Request) {
   try {
-    const headerKey = request.headers.get('x-gemini-key')?.trim();
-    const apiKey = process.env.GEMINI_API_KEY?.trim() || headerKey;
-
-    if (!apiKey) {
-      return new Response(
-        JSON.stringify({ error: 'GEMINI_API_KEY is missing.' }),
-        { status: 500, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
     const body = (await request.json()) as AnswerRequestBody;
     const question = body.question?.trim() ?? '';
     const coding = readCodingTask(body.coding);
@@ -72,11 +63,6 @@ export async function POST(request: Request) {
     const requestedModel = ALLOWED_MODELS.has(body.model ?? '')
       ? (body.model as string)
       : 'gemini-3.5-flash-lite';
-
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { apiVersion: 'v1beta' },
-    });
 
     const refinement = readRefinement(body.refinement);
     const strategy = selectStrategy(question, body.conversation, Boolean(body.imageBase64));
@@ -129,12 +115,17 @@ export async function POST(request: Request) {
     let lastErr: unknown = null;
 
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (request.signal.aborted) return new Response(null, { status: 499 });
+      const key = await reserveGemini(request, coding || body.imageBase64 || refinement?.action === 'Code' ? 'coding' : 'answer');
+      if (key instanceof Response) return key;
+      const ai = new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1beta' } });
       try {
         streamResult = await ai.models.generateContentStream({
           model: activeModel,
           contents: [{ role: 'user', parts }],
           config: {
             systemInstruction,
+            abortSignal: request.signal,
             temperature: 0.3,
             maxOutputTokens: coding ? 4000 : refinement?.action === 'Code' ? 1400 : answerBudget(strategy, preferences.responseStyle),
           },

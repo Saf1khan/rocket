@@ -1,3 +1,4 @@
+import { aiFetch } from './ai-fetch';
 import type { LiveTranscriptEvent } from './question-gate';
 
 export interface LiveSessionCallbacks {
@@ -268,12 +269,12 @@ export class GeminiLiveTranscriber {
     try {
       const headers: Record<string, string> = {};
       if (this.byokKey) headers['x-gemini-key'] = this.byokKey;
-      const res = await fetch('/api/token', { method: 'POST', headers, signal });
-      const data = await res.json() as { token?: string; error?: string };
+      const res = await aiFetch('/api/token', { method: 'POST', headers, signal });
+      const data = await res.json() as { token?: string; error?: string; code?: string };
       if (signal.aborted) return;
       if (!res.ok || !data.token) {
         this.recover(data.error || 'Failed to mint live transcription token',
-          res.status >= 500 || res.status === 429 || res.status === 408);
+          res.status >= 500 || (res.status === 429 && data.code !== 'CREDIT_LIMIT') || res.status === 408);
         return;
       }
 

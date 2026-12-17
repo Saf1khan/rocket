@@ -1,3 +1,4 @@
+import { aiFetch } from './ai-fetch';
 import { connectChannel, requestAudio, speechThreshold } from './audio-channel';
 import { GeminiLiveTranscriber } from './live-transcribe';
 import type { InterviewSession } from './sessions';
@@ -91,7 +92,7 @@ export async function checkAnswer(model: InterviewSession['model'], apiKey: stri
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey?.trim()) headers['x-gemini-key'] = apiKey.trim();
   const start = performance.now();
-  const response = await fetch('/api/answer', {
+  const response = await aiFetch('/api/answer', {
     method: 'POST', headers,
     signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
     body: JSON.stringify({ model, sessionType: 'mock', responseStyle: 'short',

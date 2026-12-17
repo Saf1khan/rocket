@@ -1,7 +1,16 @@
 'use client';
+import { aiFetch } from '@/lib/ai-fetch';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CodingRequest } from '@/lib/coding';
+import type { User } from '@supabase/supabase-js';
+import { cloudClient } from '@/lib/cloud';
+import { Account } from '@/components/account';
+import { UsagePanel } from '@/components/usage-panel';
+import { SessionHistory } from '@/components/session-history';
+import { MockInterview } from '@/components/mock-interview';
+import { historyStore, SessionRecorder, type SessionReview } from '@/lib/session-history';
+import { useWorkspace } from '@/components/use-workspace';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { candidateChannel, connectChannel, requestAudio } from '@/lib/audio-channel';
 import { AnswerScheduler } from '@/lib/answer-scheduler';
@@ -19,20 +28,18 @@ import {
   getTriggerDelayMs,
   isSelfEchoOfAnswer,
   type TranscriptState,
+  type LiveTranscriptEvent,
 } from '@/lib/question-gate';
 import { GeminiLiveTranscriber } from '@/lib/live-transcribe';
 import {
   buildVoiceProfile,
   classifySpeakerChunk,
-  type VoiceProfile,
 } from '@/lib/voiceprint';
 import {
   createNewSession,
   createSavedDocument,
   createSavedResume,
   type InterviewSession,
-  type SavedDocument,
-  type SavedResume,
   type SessionType,
 } from '@/lib/sessions';
 import {
@@ -40,7 +47,6 @@ import {
   type MeniscusTabItem,
 } from '@/components/ui/meniscus-liquid-tab-bar';
 
-const STORE_KEY = 'rocket_workspace_v3';
 
 type DashboardTab = 'sessions' | 'resumes' | 'documents' | 'voice';
 
@@ -142,23 +148,6 @@ const DASHBOARD_TABS: MeniscusTabItem[] = [
 ];
 
 
-interface WorkspaceData {
-  resumes: SavedResume[];
-  documents: SavedDocument[];
-  sessions: InterviewSession[];
-  voiceProfile: VoiceProfile | null;
-  voiceThreshold: number;
-  byokKey: string;
-}
-
-const DEFAULT_WORKSPACE: WorkspaceData = {
-  resumes: [],
-  documents: [],
-  sessions: [],
-  voiceProfile: null,
-  voiceThreshold: 0.72,
-  byokKey: '',
-};
 
 
 
@@ -175,14 +164,38 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 export default function RocketCopilotApp() {
+  const [user, setUser] = useState<User | null>();
+  useEffect(() => {
+    const client = cloudClient();
+    if (!client) {
+      queueMicrotask(() => setUser(null));
+      return;
+    }
+    const { data } = client.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+    });
+    return () => data.subscription.unsubscribe();
+  }, []);
+  if (user === undefined) return <p role="status" className="p-6">Opening Rocket…</p>;
+  return <WorkspaceApp key={user?.id ?? 'guest'} user={user} />;
+}
+
+function WorkspaceApp({ user }: { user: User | null }) {
   const reducedMotion = useReducedMotion();
 
-  const [workspace, setWorkspace] = useState<WorkspaceData>(DEFAULT_WORKSPACE);
+  const { workspace, persistWorkspace, status: syncStatus, warning, refresh, copyGuest } = useWorkspace(user?.id);
   const [activeTab, setActiveTab] = useState<DashboardTab>('sessions');
   const [typeFilter, setTypeFilter] = useState<'all' | SessionType>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'past'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const recorder = useRef<SessionRecorder | null>(null);
+  const historyOwner = user?.id ?? 'guest';
+  const [saveText, setSaveText] = useState(false);
+  const [freePractice, setFreePractice] = useState(false);
+  const [history, setHistory] = useState<SessionReview | 'list' | null>(null);
+  const [historyError, setHistoryError] = useState('');
+  const [finishing, setFinishing] = useState(false);
   const [showKeyInput, setShowKeyInput] = useState(false);
 
   // 2-Step ParakeetAI-Style Create Session Modal
@@ -274,31 +287,6 @@ export default function RocketCopilotApp() {
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    queueMicrotask(() => {
-      try {
-        const raw = localStorage.getItem(STORE_KEY) || localStorage.getItem('rocket_workspace_v2');
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<WorkspaceData>;
-          setWorkspace({ ...DEFAULT_WORKSPACE, ...parsed });
-        }
-      } catch {
-        // ignore invalid storage
-      }
-    });
-  }, []);
-
-  const persistWorkspace = (updater: (prev: WorkspaceData) => WorkspaceData) => {
-    setWorkspace((prev) => {
-      const next = updater(prev);
-      try {
-        localStorage.setItem(STORE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
 
   const getCurrentTurnSpeaker = useCallback((): 'ME' | 'INTERVIEWER' => {
     const recentVotes = speakerVotesRef.current.slice(-8);
@@ -341,7 +329,7 @@ export default function RocketCopilotApp() {
         if (ws.byokKey.trim()) headers['x-gemini-key'] = ws.byokKey.trim();
 
         try {
-          const res = await fetch('/api/answer', {
+          const res = await aiFetch('/api/answer', {
             method: 'POST',
             headers,
             signal,
@@ -420,6 +408,7 @@ export default function RocketCopilotApp() {
               timestamp: Date.now(),
             };
             setStreamingCard(null);
+            recorder.current?.recordAnswer(doneCard);
             qaCardsRef.current = [doneCard, ...qaCardsRef.current].slice(0, 20);
             setQaCards(qaCardsRef.current);
             setAnswerMeta(`First text ${firstText || elapsed()}s · Total ${elapsed()}s · ${modelUsed}`);
@@ -479,6 +468,7 @@ export default function RocketCopilotApp() {
   }, [scheduler, transcript.activeTurnText, transcript.interimText, paused, status, captureTabAudio, getCurrentTurnSpeaker, considerQuestion]);
 
   const stopSession = useCallback(() => {
+    recorder.current?.listening(false);
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     scheduler.stop();
     detector.reset();
@@ -518,7 +508,8 @@ export default function RocketCopilotApp() {
     setStatus('stopped');
   }, [scheduler, detector]);
 
-  const startLiveSession = async () => {
+  const startLiveSession = async (dictate?: (event: LiveTranscriptEvent) => void) => {
+    const useTab = captureTabAudio && !dictate;
     const id = ++captureId.current;
     const current = () => captureId.current === id;
     const keep = (stream: MediaStream) => {
@@ -541,7 +532,7 @@ export default function RocketCopilotApp() {
       speakerVotesRef.current = [];
 
       let tabStream: MediaStream | null = null;
-      if (captureTabAudio) {
+      if (useTab) {
         tabStream = await requestAudio('tab');
         if (!keep(tabStream)) return;
         const track = tabStream.getAudioTracks()[0];
@@ -562,7 +553,7 @@ export default function RocketCopilotApp() {
       const micTrack = micStream.getAudioTracks()[0];
       micTrack.onended = () => {
         if (!current()) return;
-        if (!captureTabAudio) return fail('Microphone disconnected. Reconnect and start listening again.');
+        if (!useTab) return fail('Microphone disconnected. Reconnect and start listening again.');
         candidateRef.current?.stop();
         candidateRef.current = null;
         setMicLevel(0);
@@ -587,6 +578,7 @@ export default function RocketCopilotApp() {
         {
           onStatusChange: (nextStatus, detail) => {
             if (!current()) return;
+            recorder.current?.listening(nextStatus === 'listening');
             if (nextStatus === 'error') return fail(detail || 'Transcription stopped. Restart listening.');
             setStatus(nextStatus);
             if (nextStatus === 'listening') {
@@ -602,9 +594,10 @@ export default function RocketCopilotApp() {
             }
           },
           onTranscript: (evt) => {
-            const turnSpeaker = captureTabAudio ? 'INTERVIEWER' :
+            if (!current() || transcriberRef.current !== transcriber) return;
+            if (dictate) return dictate(evt);
+            const turnSpeaker = useTab ? 'INTERVIEWER' :
               pausedRef.current ? 'ME' : getCurrentTurnSpeaker();
-            if (transcriberRef.current !== transcriber) return;
             const before = transcriptRef.current;
             const next = applySmartTranscriptEvent(before, { ...evt, speaker: turnSpeaker });
             transcriptRef.current = next;
@@ -613,13 +606,16 @@ export default function RocketCopilotApp() {
             if (evt.turnComplete) {
               const turn = next.committedTurns !== before.committedTurns
                 ? next.committedTurns.at(-1) : undefined;
-              if (turn) memory.record(turn);
+              if (turn) {
+                memory.record(turn);
+                recorder.current?.recordTurn(turn);
+              }
               const completed = turn?.text;
               if (
                 completed &&
                 sess?.autoAnswer &&
                 !pausedRef.current &&
-                (turnSpeaker !== 'ME' || !ws.voiceProfile || captureTabAudio)
+                (turnSpeaker !== 'ME' || !ws.voiceProfile || useTab)
               ) {
                 considerQuestion(completed, true);
               } else {
@@ -631,7 +627,7 @@ export default function RocketCopilotApp() {
           },
         },
         ws.byokKey,
-        captureTabAudio ? 'tab' : 'mic'
+        useTab ? 'tab' : 'mic'
       );
 
       transcriberRef.current = transcriber;
@@ -639,7 +635,7 @@ export default function RocketCopilotApp() {
       connectChannel(audioCtx, tabStream ?? micStream, tabStream ? setTabLevel : setMicLevel, pcm => {
         if (!current()) return;
         transcriber.sendPcmChunk(pcm);
-        if (tabStream) return;
+        if (tabStream || dictate) return;
         const pcmInt16 = new Int16Array(pcm);
         const cls = classifySpeakerChunk(
           pcmInt16,
@@ -671,7 +667,10 @@ export default function RocketCopilotApp() {
             const next = mergeCandidate(transcriptRef.current, event);
             if (next === transcriptRef.current) return;
             const turn = next.committedTurns.at(-1);
-            if (turn) memory.record(turn);
+            if (turn) {
+              memory.record(turn);
+              recorder.current?.recordTurn(turn);
+            }
             transcriptRef.current = next;
             setTranscript(next);
           },
@@ -724,6 +723,16 @@ export default function RocketCopilotApp() {
     return () => stopSession();
   }, [stopSession]);
 
+  useEffect(() => {
+    if (activeSessionId && !activeSession) {
+      queueMicrotask(() => {
+        stopSession();
+        memory.reset();
+        setActiveSessionId(null);
+      });
+    }
+  }, [activeSessionId, activeSession, memory, stopSession]);
+
   const handleVoiceEnrollment = async () => {
     setEnrolling(true);
     setEnrollProgress(0);
@@ -774,7 +783,7 @@ export default function RocketCopilotApp() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (workspace.byokKey.trim()) headers['x-gemini-key'] = workspace.byokKey.trim();
 
-      const res = await fetch('/api/parse-job', {
+      const res = await aiFetch('/api/parse-job', {
         method: 'POST',
         headers,
         body: JSON.stringify({ url: jobLinkUrl.trim() }),
@@ -808,7 +817,7 @@ export default function RocketCopilotApp() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (workspace.byokKey.trim()) headers['x-gemini-key'] = workspace.byokKey.trim();
 
-      const res = await fetch('/api/extract', {
+      const res = await aiFetch('/api/extract', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -855,6 +864,7 @@ export default function RocketCopilotApp() {
   };
 
   const openCreateModal = () => {
+    setSaveText(false);
     setModalStep(1);
     setJobLinkError('');
     setFormResumeId((prev) => workspace.resumes.some(r => r.id === prev) ? prev : workspace.resumes[0]?.id || '');
@@ -879,10 +889,15 @@ export default function RocketCopilotApp() {
       sessions: [newSess, ...prev.sessions],
     }));
     setShowCreateModal(false);
-    launchSession(newSess.id);
+    launchSession(newSess.id, saveText);
   };
 
-  function launchSession(id: string) {
+  function launchSession(id: string, retain = false) {
+    setFreePractice(false);
+    recorder.current = new SessionRecorder();
+    recorder.current.setRetention(retain);
+    setSaveText(retain);
+    setHistoryError('');
     memory.reset();
     setStatusNote('');
     setStatus('idle');
@@ -896,7 +911,60 @@ export default function RocketCopilotApp() {
     setActiveSessionId(id);
   }
 
+  async function finishSession(session: InterviewSession) {
+    if (!recorder.current) return;
+    stopSession();
+    const review = recorder.current.finish(session);
+    recorder.current = null;
+    memory.reset();
+    qaCardsRef.current = [];
+    setQaCards([]);
+    transcriptRef.current = INITIAL_TRANSCRIPT_STATE;
+    setTranscript(INITIAL_TRANSCRIPT_STATE);
+    if (review) {
+      setFinishing(true);
+      try {
+        await historyStore.save(historyOwner, review);
+      } catch {
+        setHistoryError('This review could not be saved. Export it before closing.');
+      } finally {
+        setFinishing(false);
+      }
+      persistWorkspace(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => s.id === session.id ? { ...s, status: 'past' } : s),
+      }));
+      setHistory(review);
+      setStatusFilter('all');
+    }
+    setActiveSessionId(null);
+  }
 
+
+  const account = <Account user={user} workspace={workspace} status={syncStatus}
+    onImport={copyGuest} onRefresh={refresh} />;
+  if (syncStatus === 'loading') return <p role="status" className="p-6">Opening workspace…</p>;
+  if (syncStatus === 'unavailable') return (
+    <main className="mx-auto max-w-lg space-y-4 p-8">
+      <h1 className="text-xl font-semibold">Couldn’t load your workspace</h1>
+      <p>Check your connection and database setup. No cloud data was replaced.</p>
+      <button className="mr-3 rounded-lg border p-2" onClick={() => refresh()}>Retry</button>
+      {account}
+    </main>
+  );
+  if (finishing) return <p role="status" className="p-6">Saving local review…</p>;
+  if (activeSession?.sessionType === 'mock' && !freePractice) {
+    return <MockInterview key={activeSession.id} session={activeSession}
+      resume={workspace.resumes.find(r => r.id === activeSession.resumeId)}
+      apiKey={workspace.byokKey} status={status} level={micLevel} note={statusNote}
+      onStartMic={startLiveSession} onStopMic={stopSession}
+      onRound={round => recorder.current?.recordRound(round)}
+      onExit={() => finishSession(activeSession)} onStudio={() => setFreePractice(true)}
+      saveText={saveText} onRetention={enabled => {
+        recorder.current?.setRetention(enabled);
+        setSaveText(enabled);
+      }} />;
+  }
   if (activeSession) {
     const lastQuestion = transcript.activeTurnText || transcript.interimText ||
       transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text || '';
@@ -921,13 +989,14 @@ export default function RocketCopilotApp() {
         meta={answerMeta}
         lastQuestion={lastQuestion}
         onTabAudio={setCaptureTabAudio}
-        onListen={startLiveSession}
+        onListen={() => startLiveSession()}
         onStop={stopSession}
         onPause={() => setPaused(p => !p)}
-        onExit={() => {
-          stopSession();
-          memory.reset();
-          setActiveSessionId(null);
+        onExit={() => finishSession(activeSession)}
+        saveText={saveText}
+        onRetention={enabled => {
+          recorder.current?.setRetention(enabled);
+          setSaveText(enabled);
         }}
         onAnswer={question => triggerAnswer(question, { force: true })}
         onRefine={(card, action) => triggerAnswer(card.question, {
@@ -968,6 +1037,8 @@ export default function RocketCopilotApp() {
           'radial-gradient(88% 52% at 50% 4%, #ffffff, transparent 76%), linear-gradient(180deg, #f3eef8, #e2daec)',
       }}
     >
+      {history && <SessionHistory owner={historyOwner} initial={history === 'list' ? undefined : history}
+        warning={historyError} onClose={() => { setHistory(null); setHistoryError(''); }} />}
       {/* Subtle Meniscus Radial Color Wash */}
       <motion.div
         aria-hidden="true"
@@ -988,9 +1059,7 @@ export default function RocketCopilotApp() {
             <span className="text-base font-bold tracking-tight text-zinc-900">
               Rocket AI
             </span>
-            <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
-              Free Gemini
-            </span>
+            {account}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1020,6 +1089,7 @@ export default function RocketCopilotApp() {
               </div>
             )}
 
+            <UsagePanel personal={Boolean(workspace.byokKey.trim())} />
             <button
               type="button"
               onClick={() => setShowKeyInput((v) => !v)}
@@ -1038,6 +1108,11 @@ export default function RocketCopilotApp() {
           </div>
         </div>
 
+        {(warning || syncStatus === 'offline' || syncStatus === 'conflict') && (
+          <p role="alert" className="bg-amber-100 px-4 py-2 text-center text-xs text-amber-900">
+            {warning || 'Changes may be unsaved. Open your account to review sync before leaving.'}
+          </p>
+        )}
         {showKeyInput && (
           <div className="mx-auto flex max-w-5xl items-center gap-2 border-t border-zinc-200/70 px-4 py-2.5 sm:px-6">
             <label className="text-xs font-medium text-zinc-600">
@@ -1090,6 +1165,10 @@ export default function RocketCopilotApp() {
                     </p>
                   </div>
 
+                  <button type="button" onClick={() => setHistory('list')}
+                    className="rounded-xl border border-zinc-200 bg-white px-4 py-2 text-sm font-semibold">
+                    Session history
+                  </button>
                   {/* Mobile Session Type Pills */}
                   <div className="flex items-center gap-1 rounded-full border border-zinc-200/80 bg-white/80 p-1 sm:hidden">
                     {(
@@ -1212,7 +1291,7 @@ export default function RocketCopilotApp() {
                             onClick={() => launchSession(sess.id)}
                             className="shrink-0 rounded-xl bg-zinc-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-600"
                           >
-                            Launch →
+                            {sess.status === 'past' ? 'Practice again →' : 'Launch →'}
                           </button>
                         </div>
                       </div>
@@ -1759,6 +1838,11 @@ export default function RocketCopilotApp() {
               ) : (
                 <div className="space-y-4">
                   {/* Step 2: Preferences & Voice Recognition */}
+                  {formType === 'mock' ? (
+                    <p className="rounded-xl bg-violet-50 p-4 text-sm text-violet-900">
+                      An AI interviewer will ask one question at a time and coach you on relevance, clarity and depth. Type or dictate your answers.
+                    </p>
+                  ) : <>
                   <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4">
                     <div className="flex items-center justify-between gap-2">
                       <div>
@@ -1807,11 +1891,22 @@ export default function RocketCopilotApp() {
                       className="h-4 w-4 accent-emerald-600"
                     />
                   </div>
+                  </>}
+
+                  <label className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200 p-3.5">
+                    <span className="text-xs font-semibold text-zinc-900">Save transcript and AI answers
+                      <span className="mt-1 block text-[11px] font-normal text-zinc-500">
+                        This run only, in this browser. Enable with permission from everyone. Off saves only a summary when you leave the studio.
+                      </span>
+                    </span>
+                    <input type="checkbox" checked={saveText} onChange={e => setSaveText(e.target.checked)}
+                      className="h-4 w-4 shrink-0 accent-emerald-600" />
+                  </label>
 
                   <div>
                     <div>
                       <label className="mb-1 block text-xs font-semibold text-zinc-800">
-                        AI Model (Free Tier)
+                        AI Model
                       </label>
                       <select
                         value={formModel}
@@ -1823,19 +1918,19 @@ export default function RocketCopilotApp() {
                         className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-800"
                       >
                         <option value="gemini-3.5-flash-lite">
-                          gemini-3.5-flash-lite (Fast · 15 RPM)
+                          gemini-3.5-flash-lite
                         </option>
                         <option value="gemini-flash-lite-latest">
                           gemini-flash-lite-latest (Auto Latest Lite)
                         </option>
                         <option value="gemini-3.8-flash">
-                          gemini-3.8-flash (Smarter · 5 RPM)
+                          gemini-3.8-flash
                         </option>
                       </select>
                     </div>
 
                   </div>
-                  <AnswerPreferences value={formPreferences} onChange={setFormPreferences} />
+                  {formType !== 'mock' && <AnswerPreferences value={formPreferences} onChange={setFormPreferences} />}
                 </div>
               )}
 

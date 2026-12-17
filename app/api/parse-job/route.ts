@@ -1,14 +1,10 @@
 import { NextResponse } from 'next/server';
+import { reserveGemini } from '@/lib/server-usage';
 import { GoogleGenAI } from '@google/genai';
 import { isSafePublicHttpUrl } from '@/lib/sessions';
 
 export async function POST(request: Request) {
   try {
-    const headerKey = request.headers.get('x-gemini-key')?.trim();
-    const apiKey = process.env.GEMINI_API_KEY?.trim() || headerKey;
-    if (!apiKey) {
-      return NextResponse.json({ error: 'GEMINI_API_KEY missing.' }, { status: 500 });
-    }
 
     const { url } = (await request.json()) as { url?: string };
     if (!url || !isSafePublicHttpUrl(url)) {
@@ -34,6 +30,8 @@ export async function POST(request: Request) {
       .replace(/\s+/g, ' ')
       .slice(0, 14000);
 
+    const apiKey = await reserveGemini(request, 'job');
+    if (apiKey instanceof Response) return apiKey;
     const ai = new GoogleGenAI({
       apiKey,
       httpOptions: { apiVersion: 'v1beta' },
@@ -51,7 +49,7 @@ export async function POST(request: Request) {
           ],
         },
       ],
-      config: { responseMimeType: 'application/json' },
+      config: { responseMimeType: 'application/json', maxOutputTokens: 3000 },
     });
 
     const parsed = JSON.parse(result.text || '{}') as {

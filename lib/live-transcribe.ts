@@ -40,7 +40,7 @@ export function parseLiveServerMessage(rawJson: string): ParsedLiveMessage {
     serverContent?: {
       turnComplete?: boolean;
       interimInputTranscription?: { text?: string };
-      inputTranscription?: { text?: string };
+      inputTranscription?: { text?: string; finished?: boolean };
     };
   };
 
@@ -62,7 +62,7 @@ export function parseLiveServerMessage(rawJson: string): ParsedLiveMessage {
   if (typeof sc.inputTranscription?.text === 'string') {
     event.cumulativeTurnText = sc.inputTranscription.text;
   }
-  if (sc.turnComplete) {
+  if (sc.turnComplete || sc.inputTranscription?.finished) {
     event.turnComplete = true;
   }
 
@@ -101,6 +101,7 @@ export class GeminiLiveTranscriber {
   private stopped = false;
   private attempt?: AbortController;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private turnTimer?: ReturnType<typeof setTimeout>;
   private buffered: { pcm: ArrayBuffer; time: number }[] = [];
   private retryCount = 0;
   private modelIdx = 0;
@@ -227,6 +228,8 @@ export class GeminiLiveTranscriber {
   }
 
   private disconnect() {
+    clearTimeout(this.turnTimer);
+    this.turnTimer = undefined;
     this.attempt?.abort();
     this.attempt = undefined;
     this.isReady = false;
@@ -320,8 +323,18 @@ export class GeminiLiveTranscriber {
             this.callbacks.onStatusChange('listening', '');
           }
           if (message.transcriptEvent && this.isReady) {
-            this.unansweredSince = undefined;
-            this.callbacks.onTranscript(message.transcriptEvent);
+            const event = message.transcriptEvent;
+            const hasText = Boolean(event.interimText?.trim() || event.cumulativeTurnText?.trim());
+            // A second empty completion must not consume the next speaker's votes.
+            if (event.turnComplete && !hasText && !this.turnTimer) return;
+            if (hasText) this.unansweredSince = undefined;
+            if (event.turnComplete) {
+              clearTimeout(this.turnTimer);
+              this.turnTimer = undefined;
+            } else if (hasText) {
+              this.armTurnEnd();
+            }
+            this.callbacks.onTranscript(event);
           }
         } catch (error) {
           console.error('Failed to parse live message:', error);
@@ -334,6 +347,17 @@ export class GeminiLiveTranscriber {
 
   private unansweredSince?: number;
   private lastAudio = 0;
+
+  // The audio gate stops sending after 600 ms of quiet. If the provider never
+  // signals completion, close the draft after another quiet interval. Neither
+  // a pause in partials alone nor a pause in audio alone should end a turn.
+  private armTurnEnd() {
+    clearTimeout(this.turnTimer);
+    this.turnTimer = setTimeout(() => {
+      this.turnTimer = undefined;
+      this.callbacks.onTranscript({ turnComplete: true });
+    }, 650);
+  }
 
   private monitor(signal: AbortSignal) {
     this.unansweredSince = undefined;
@@ -362,6 +386,7 @@ export class GeminiLiveTranscriber {
       this.buffered.push({ pcm, time: now });
       return;
     }
+    if (this.turnTimer) this.armTurnEnd();
     if (now - this.lastAudio > 3000) this.unansweredSince = undefined;
     this.unansweredSince ??= now;
     this.lastAudio = now;

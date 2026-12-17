@@ -1,5 +1,5 @@
 import {
-  INITIAL_TRANSCRIPT_STATE, applySmartTranscriptEvent, isSelfEchoOfAnswer, liveDraft,
+  INITIAL_TRANSCRIPT_STATE, applySmartTranscriptEvent, isSelfEchoOfAnswer, liveDraft, shouldTriggerAnswer,
   type LiveTranscriptEvent, type TranscriptState,
 } from './question-gate';
 
@@ -23,10 +23,11 @@ export class InterviewerChannel {
   private draft = INITIAL_TRANSCRIPT_STATE;
   private mine = false;
   private reading = false;
+  private paused = false;
 
   reset() {
     this.draft = INITIAL_TRANSCRIPT_STATE;
-    this.mine = this.reading = false;
+    this.mine = this.reading = this.paused = false;
   }
 
   update(history: TranscriptState, event: LiveTranscriptEvent, mic?: MicEvidence) {
@@ -35,8 +36,20 @@ export class InterviewerChannel {
     const speaker = mic?.enrolled ? micSpeaker(mic.votes) : 'INTERVIEWER';
     let hold = false;
     if (mic) {
-      this.mine ||= mic.paused || (speaker === 'ME' && (mic.votes.length >= 3 || !!event.turnComplete));
-      this.reading ||= mic.answers.some(answer => isSelfEchoOfAnswer(text, answer));
+      this.paused ||= mic.paused;
+      const echo = mic.answers.some(answer => isSelfEchoOfAnswer(text, answer));
+      // Initial votes may still be from the candidate. Reconsider only a fresh
+      // question with sustained interviewer evidence, never a bare end marker.
+      const previous = liveDraft(this.draft);
+      if ((this.mine || this.reading) && !echo && !this.paused &&
+          text !== previous && mic.votes.length >= 5 &&
+          mic.votes.slice(-5).every(v => v === 'INTERVIEWER') &&
+          (!this.reading || !text.toLowerCase().startsWith(previous.toLowerCase())) &&
+          shouldTriggerAnswer(text)) {
+        this.mine = this.reading = false;
+      }
+      this.mine ||= this.paused || (speaker === 'ME' && (mic.votes.length >= 3 || !!event.turnComplete));
+      this.reading ||= echo;
       // A short prefix can still become a real follow-up. Wait for more words.
       hold = !event.turnComplete && ((mic.enrolled && mic.votes.length < 3) ||
         (text.trim().split(/\s+/).length <= 3 && !text.endsWith('?') &&

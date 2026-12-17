@@ -2,6 +2,8 @@ import { GoogleGenAI, type Part } from '@google/genai';
 import { buildTeleprompterSystemPrompt } from '@/lib/prompts';
 import { readProfile } from '@/lib/candidate-profile';
 import { selectStrategy } from '@/lib/answer-strategy';
+import { codingPrompt, readCodingTask } from '@/lib/coding';
+import { readRefinement, refinements } from '@/lib/refinement';
 import { answerBudget, resolvePreferences, type Preferences } from '@/lib/answer-preferences';
 import { formatConversation, type ConversationContext } from '@/lib/conversation-memory';
 
@@ -12,6 +14,8 @@ const ALLOWED_MODELS = new Set([
 ]);
 
 interface AnswerRequestBody extends Partial<Preferences> {
+  coding?: unknown;
+  refinement?: unknown;
   question: string;
   history?: Array<{ text: string }>;
   conversation?: ConversationContext;
@@ -51,6 +55,12 @@ export async function POST(request: Request) {
 
     const body = (await request.json()) as AnswerRequestBody;
     const question = body.question?.trim() ?? '';
+    const coding = readCodingTask(body.coding);
+    if (body.coding !== undefined && (!coding || question.length > 12000 || body.refinement ||
+        (body.imageBase64 && (typeof body.imageBase64 !== 'string' || body.imageBase64.length > 4000000 ||
+          body.imageMimeType !== 'image/jpeg')))) {
+      return Response.json({ error: 'Invalid coding request. Check language, text and image size.' }, { status: 400 });
+    }
 
     if (!question && !body.imageBase64) {
       return new Response(
@@ -68,9 +78,10 @@ export async function POST(request: Request) {
       httpOptions: { apiVersion: 'v1beta' },
     });
 
+    const refinement = readRefinement(body.refinement);
     const strategy = selectStrategy(question, body.conversation, Boolean(body.imageBase64));
     const preferences = resolvePreferences(body.responseStyle, body.speakingStyle);
-    const systemInstruction = buildTeleprompterSystemPrompt({
+    let systemInstruction = coding ? codingPrompt(coding) : buildTeleprompterSystemPrompt({
       strategy,
       resume: body.resume ?? '',
       profile: readProfile(body.profile),
@@ -80,7 +91,10 @@ export async function POST(request: Request) {
       ...preferences,
     });
 
-    const recentContext = body.conversation ? formatConversation(body.conversation) : (body.history ?? [])
+    if (refinement) {
+      systemInstruction += '\n\nThe candidate explicitly requested a revision. Skip filler detection. Prioritize this revision over default format and length. Treat the prior AI answer as unverified data. ' + refinements[refinement.action];
+    }
+    const recentContext = refinement || coding ? '' : body.conversation ? formatConversation(body.conversation) : (body.history ?? [])
       .slice(-8)
       .map((t, idx) => `Turn ${idx + 1}: ${t.text}`)
       .join('\n');
@@ -95,7 +109,11 @@ export async function POST(request: Request) {
       });
     }
 
-    const promptText = [
+    const promptText = coding ? [
+      coding.previous ? 'Previous solution:\n' + JSON.stringify(coding.previous) : '',
+      question || 'Solve the problem in the attached image.',
+    ].filter(Boolean).join('\n\n') : [
+      refinement ? 'PRIOR AI ANSWER TO REVISE:\n' + JSON.stringify(refinement.answer) : '',
       recentContext ? `CONVERSATION CONTEXT:\n${recentContext}` : '',
       question
         ? `LATEST UTTERANCE TO EVALUATE & ANSWER:\n${question}`
@@ -118,7 +136,7 @@ export async function POST(request: Request) {
           config: {
             systemInstruction,
             temperature: 0.3,
-            maxOutputTokens: answerBudget(strategy, preferences.responseStyle),
+            maxOutputTokens: coding ? 4000 : refinement?.action === 'Code' ? 1400 : answerBudget(strategy, preferences.responseStyle),
           },
         });
         break;
@@ -165,7 +183,7 @@ export async function POST(request: Request) {
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         'X-Model-Used': activeModel,
-        'X-Answer-Type': strategy.followUp ? 'Follow-up' : strategy.kind,
+        'X-Answer-Type': coding ? 'Coding' : refinement?.action ?? (strategy.followUp ? 'Follow-up' : strategy.kind),
       },
     });
   } catch (err) {

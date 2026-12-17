@@ -1,13 +1,16 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CodingRequest } from '@/lib/coding';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
-import { candidateChannel, connectChannel } from '@/lib/audio-channel';
+import { candidateChannel, connectChannel, requestAudio } from '@/lib/audio-channel';
 import { AnswerScheduler } from '@/lib/answer-scheduler';
 import { ConversationMemory } from '@/lib/conversation-memory';
 import { CandidateProfileEditor } from '@/components/candidate-profile-editor';
 import { AnswerPreferences } from '@/components/answer-preferences';
-import { resolvePreferences, tones, lengths, type Preferences } from '@/lib/answer-preferences';
+import { resolvePreferences, type Preferences } from '@/lib/answer-preferences';
+import { InterviewStudio, type QaCard } from '@/components/interview-studio';
+import type { Refinement } from '@/lib/refinement';
 import { extractCustomVocabulary } from '@/lib/prompts';
 import {
   INITIAL_TRANSCRIPT_STATE,
@@ -138,14 +141,6 @@ const DASHBOARD_TABS: MeniscusTabItem[] = [
   },
 ];
 
-interface QaCard {
-  id: string;
-  question: string;
-  answer: string;
-  modelUsed: string;
-  answerType?: string;
-  timestamp: number;
-}
 
 interface WorkspaceData {
   resumes: SavedResume[];
@@ -165,85 +160,7 @@ const DEFAULT_WORKSPACE: WorkspaceData = {
   byokKey: '',
 };
 
-function renderFormattedLine(line: string, idx: number) {
-  const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return (
-    <p key={idx} className="leading-relaxed">
-      {parts.map((part, i) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return (
-            <strong key={i} className="font-semibold text-white">
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
-        if (part.startsWith('`') && part.endsWith('`')) {
-          return (
-            <code
-              key={i}
-              className="rounded bg-[#0c0814] px-1.5 py-0.5 font-mono text-sm text-[#c9f24a]"
-            >
-              {part.slice(1, -1)}
-            </code>
-          );
-        }
-        return <span key={i}>{part}</span>;
-      })}
-    </p>
-  );
-}
 
-function FormattedAnswer({ text }: { text: string }) {
-  const blocks = text.split(/(```[\s\S]*?```)/g);
-  return (
-    <div className="space-y-2 text-base text-zinc-200 sm:text-lg">
-      {blocks.map((block, bIdx) => {
-        if (block.startsWith('```') && block.endsWith('```')) {
-          const code = block.replace(/^```[^\n]*\n?/, '').replace(/```$/, '');
-          return (
-            <pre
-              key={bIdx}
-              className="overflow-x-auto rounded-lg border border-white/10 bg-[#0c0814] p-3 font-mono text-sm text-[#c9f24a]"
-            >
-              <code>{code}</code>
-            </pre>
-          );
-        }
-        return (
-          <div key={bIdx} className="space-y-1.5">
-            {block
-              .split('\n')
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .map((line, lIdx) => renderFormattedLine(line, lIdx))}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-async function compressImageFile(
-  file: File
-): Promise<{ base64: string; mimeType: string }> {
-  const bitmap = await createImageBitmap(file);
-  const maxDim = 1280;
-  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-  const width = Math.round(bitmap.width * scale);
-  const height = Math.round(bitmap.height * scale);
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable');
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-  const base64 = dataUrl.split(',')[1] || '';
-  return { base64, mimeType: 'image/jpeg' };
-}
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -312,7 +229,6 @@ export default function RocketCopilotApp() {
   const [qaCards, setQaCards] = useState<QaCard[]>([]);
   const [streamingCard, setStreamingCard] = useState<QaCard | null>(null);
   const [answerMeta, setAnswerMeta] = useState('');
-  const [manualInput, setManualInput] = useState('');
 
   const workspaceRef = useRef(workspace);
   const pausedRef = useRef(paused);
@@ -325,7 +241,6 @@ export default function RocketCopilotApp() {
   const [micNote, setMicNote] = useState('');
   const candidateRef = useRef<GeminiLiveTranscriber | null>(null);
   const captureId = useRef(0);
-  const answersScrollRef = useRef<HTMLDivElement | null>(null);
 
   const activeSession = workspace.sessions.find((s) => s.id === activeSessionId);
 
@@ -356,7 +271,6 @@ export default function RocketCopilotApp() {
   const [memory] = useState(() => new ConversationMemory());
   const [detector] = useState(() => new QuestionDetector());
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -396,12 +310,13 @@ export default function RocketCopilotApp() {
   const triggerAnswer = useCallback(
     async (
       questionText: string,
-      opts?: { force?: boolean; imageBase64?: string; imageMimeType?: string }
+      opts?: { force?: boolean; coding?: CodingRequest; refinement?: Refinement }
     ) => {
       const cleanQ = questionText.trim();
-      if (!cleanQ && !opts?.imageBase64) return;
+      const coding = opts?.coding;
+      if (!cleanQ && !coding?.imageBase64) return;
       if (!opts?.force && pausedRef.current) return;
-      const exchange = memory.capture(cleanQ);
+      const exchange = coding ? undefined : memory.capture(cleanQ);
       const requestedAt = performance.now();
       const elapsed = () => ((performance.now() - requestedAt) / 1000).toFixed(1);
       return scheduler.submit(cleanQ, async (signal) => {
@@ -414,13 +329,13 @@ export default function RocketCopilotApp() {
         const cardId = `qa_${Date.now()}`;
         setStreamingCard({
           id: cardId,
-          question: cleanQ || 'Screen / Code Photo Analysis',
+          question: cleanQ || 'Screenshot problem',
+          language: coding?.language,
           answer: '',
           modelUsed: sess?.model || 'gemini-3.5-flash-lite',
           timestamp: Date.now(),
         });
         setAnswerMeta('Generating...');
-        answersScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (ws.byokKey.trim()) headers['x-gemini-key'] = ws.byokKey.trim();
@@ -430,9 +345,16 @@ export default function RocketCopilotApp() {
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify({
+            body: JSON.stringify(coding ? {
               question: cleanQ,
-              conversation: exchange.context(),
+              coding: { language: coding.language, previous: coding.previous },
+              imageBase64: coding.imageBase64,
+              imageMimeType: coding.imageBase64 ? 'image/jpeg' : undefined,
+              model: sess?.model,
+            } : {
+              question: cleanQ,
+              refinement: opts?.refinement,
+              conversation: exchange?.context(),
               resume: resume?.profile ? '' : resume?.content || '',
               profile: resume?.profile,
               documents: doc?.content || '',
@@ -440,8 +362,6 @@ export default function RocketCopilotApp() {
               sessionType: sess?.sessionType || 'interview',
               ...resolvePreferences(sess?.responseStyle, sess?.speakingStyle),
               model: sess?.model || 'gemini-3.5-flash-lite',
-              imageBase64: opts?.imageBase64,
-              imageMimeType: opts?.imageMimeType,
             }),
           });
 
@@ -477,7 +397,8 @@ export default function RocketCopilotApp() {
               }
               setStreamingCard({
                 id: cardId,
-                question: cleanQ || 'Screen / Code Photo Analysis',
+                question: cleanQ || 'Screenshot problem',
+                language: coding?.language,
                 answer: accumulated,
                 answerType,
                 modelUsed,
@@ -488,10 +409,11 @@ export default function RocketCopilotApp() {
 
           const finalTrimmed = accumulated.trim();
           if (finalTrimmed && !finalTrimmed.startsWith('[SKIP]')) {
-            exchange.answered(finalTrimmed);
+            if (!opts?.refinement) exchange?.answered(finalTrimmed);
             const doneCard: QaCard = {
               id: cardId,
-              question: cleanQ || 'Screen / Code Photo Analysis',
+              question: cleanQ || 'Screenshot problem',
+              language: coding?.language,
               answer: finalTrimmed,
               answerType,
               modelUsed,
@@ -561,6 +483,8 @@ export default function RocketCopilotApp() {
     scheduler.stop();
     detector.reset();
     setStreamingCard(null);
+    setPaused(false);
+    setAnswerMeta('');
     captureId.current++;
     candidateRef.current?.stop();
     candidateRef.current = null;
@@ -618,30 +542,13 @@ export default function RocketCopilotApp() {
 
       let tabStream: MediaStream | null = null;
       if (captureTabAudio) {
-        if (!navigator.mediaDevices?.getDisplayMedia) {
-          throw new Error('Tab capture unavailable. Use a supported browser or disable Tab Audio.');
-        }
-        tabStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        tabStream = await requestAudio('tab');
         if (!keep(tabStream)) return;
         const track = tabStream.getAudioTracks()[0];
-        if (!track || track.readyState !== 'live') {
-          throw new Error('Select the meeting tab and enable Share tab audio, then try again.');
-        }
-        const surface = tabStream.getVideoTracks()[0]?.getSettings().displaySurface;
-        if (surface && surface !== 'browser') {
-          throw new Error('Choose a browser tab to isolate meeting audio.');
-        }
         track.onended = () => fail('Tab audio ended. Restart listening to share the meeting tab again.');
-        tabStream.getVideoTracks().forEach(t => t.stop());
       }
 
-      const micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      const micStream = await requestAudio('mic');
       if (!keep(micStream)) return;
 
       const audioCtx = new AudioContext();
@@ -977,338 +884,62 @@ export default function RocketCopilotApp() {
 
   function launchSession(id: string) {
     memory.reset();
+    setStatusNote('');
+    setStatus('idle');
     qaCardsRef.current = [];
     latestDisplayedAnswerRef.current = '';
     setQaCards([]);
     setAnswerMeta('');
     setPaused(false);
-    setManualInput('');
     transcriptRef.current = INITIAL_TRANSCRIPT_STATE;
     setTranscript(INITIAL_TRANSCRIPT_STATE);
     setActiveSessionId(id);
   }
 
-  const handlePhotoSnap = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      setAnswerMeta('Compressing image...');
-      const { base64, mimeType } = await compressImageFile(file);
-      const recentText =
-        transcript.activeTurnText ||
-        transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text ||
-        '';
-      await triggerAnswer(recentText, {
-        force: true,
-        imageBase64: base64,
-        imageMimeType: mimeType,
-      });
-    } catch (err) {
-      setAnswerMeta(err instanceof Error ? err.message : 'Image upload failed');
-    }
-  };
 
-  const handleManualSend = () => {
-    const text =
-      manualInput.trim() ||
-      transcript.activeTurnText ||
-      transcript.interimText ||
-      transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text ||
-      '';
-    if (!text) return;
-    setManualInput('');
-    triggerAnswer(text, { force: true });
-  };
-
-  // ================= LIVE INTERVIEW TELEPROMPTER STUDIO (MENISCUS DARK) =================
   if (activeSession) {
-    const isRunning =
-      status === 'connecting' || status === 'listening' || status === 'reconnecting';
-    const currentLive = transcript.activeTurnText || transcript.interimText;
-    const preferences = resolvePreferences(activeSession.responseStyle, activeSession.speakingStyle);
-
+    const lastQuestion = transcript.activeTurnText || transcript.interimText ||
+      transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text || '';
     return (
-      <div
-        className="flex min-h-dvh flex-col text-zinc-100"
-        style={{
-          background:
-            'radial-gradient(88% 52% at 50% 4%, #342846, transparent 76%), linear-gradient(180deg, #2b2138, #110c18)',
+      <InterviewStudio
+        key={activeSession.id}
+        session={activeSession}
+        apiKey={workspace.byokKey}
+        resumeName={workspace.resumes.find(r => r.id === activeSession.resumeId)?.name}
+        status={status}
+        note={statusNote}
+        micNote={micNote}
+        paused={paused}
+        tabAudio={captureTabAudio}
+        voiceId={Boolean(workspace.voiceProfile)}
+        speaker={detectedSpeaker}
+        micLevel={micLevel}
+        tabLevel={tabLevel}
+        transcript={transcript}
+        cards={qaCards}
+        streaming={streamingCard}
+        meta={answerMeta}
+        lastQuestion={lastQuestion}
+        onTabAudio={setCaptureTabAudio}
+        onListen={startLiveSession}
+        onStop={stopSession}
+        onPause={() => setPaused(p => !p)}
+        onExit={() => {
+          stopSession();
+          memory.reset();
+          setActiveSessionId(null);
         }}
-      >
-        <header className="flex items-center justify-between border-b border-white/10 bg-[#1b1529]/75 px-4 py-3 backdrop-blur-xl">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                stopSession();
-                memory.reset();
-                setActiveSessionId(null);
-              }}
-              className="rounded-xl border border-white/15 bg-[#0c0814]/80 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/30"
-            >
-              ← Sessions
-            </button>
-            <div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    status === 'listening'
-                      ? 'animate-pulse bg-[#c9f24a] shadow-[0_0_10px_#c9f24a]'
-                      : isRunning
-                      ? 'bg-[#ffd23f]'
-                      : 'bg-zinc-600'
-                  }`}
-                />
-                <h1 className="text-sm font-semibold text-white">
-                  {activeSession.company} · {activeSession.role}
-                </h1>
-              </div>
-              <p className="text-[11px] text-zinc-400">
-                {paused ? 'Paused (Your Turn)' : status}
-                {workspace.voiceProfile && !captureTabAudio
-                  ? ` · Voice ID: ${
-                      detectedSpeaker === 'ME'
-                        ? 'You (Ignored)'
-                        : detectedSpeaker === 'INTERVIEWER'
-                        ? 'Interviewer'
-                        : 'Ready'
-                    }`
-                  : ''}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            <label className="hidden items-center gap-1.5 text-xs text-zinc-300 sm:flex">
-              <input
-                type="checkbox"
-                disabled={isRunning}
-                checked={captureTabAudio}
-                onChange={(e) => setCaptureTabAudio(e.target.checked)}
-                className="accent-[#c9f24a]"
-              />
-              Tab Audio
-            </label>
-            <span className="rounded-full border border-[#c9f24a]/35 bg-[#c9f24a]/10 px-2.5 py-1 text-xs font-medium text-[#c9f24a]">
-              {activeSession.autoAnswer ? 'Auto-Answer ON' : 'Manual Mode'}
-            </span>
-          </div>
-        </header>
-
-        <main className="mx-auto grid w-full max-w-6xl flex-1 gap-3 p-3 pb-36 sm:p-4 lg:grid-cols-12 lg:gap-4">
-          {/* Primary Larger Panel: AI Teleprompter Answers (Top on mobile, Right 8 cols on desktop) */}
-          <section
-            ref={answersScrollRef}
-            className="order-1 flex flex-col gap-3 overflow-y-auto lg:order-2 lg:col-span-8 lg:max-h-[calc(100dvh-11rem)]"
-          >
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                AI Answers
-              </span>
-              <span className="text-xs text-zinc-400">{answerMeta}</span>
-            </div>
-
-            <details className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-zinc-300">
-              <summary className="cursor-pointer">
-                Answer preferences · {lengths[preferences.responseStyle].label} · {tones[preferences.speakingStyle].label}
-              </summary>
-              <div className="mt-3">
-                <AnswerPreferences live value={preferences} onChange={next => {
-                  persistWorkspace(prev => ({
-                    ...prev,
-                    sessions: prev.sessions.map(session => session.id === activeSession.id
-                      ? { ...session, ...next } : session),
-                  }));
-                }} />
-                <p className="mt-2 text-zinc-400">Applies to the next answer and saves for this session.</p>
-              </div>
-            </details>
-
-            {statusNote && (
-              <div
-                className={`rounded-xl border px-3 py-2 text-xs ${
-                  status === 'reconnecting'
-                    ? 'border-amber-400/40 bg-amber-950/50 text-amber-200'
-                    : 'border-red-500/40 bg-red-950/60 text-red-200'
-                }`}
-              >
-                {statusNote}
-              </div>
-            )}
-
-            {streamingCard && (
-              <div className="rounded-2xl border border-[#c9f24a]/50 bg-[#1b1529]/95 p-4 shadow-[0_0_32px_rgba(201,242,74,0.14),inset_0_1px_0_rgba(255,255,255,0.14)] backdrop-blur-xl sm:p-6">
-                <div className="mb-3 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
-                  <p className="line-clamp-2 text-xs font-medium text-[#c9f24a]/90">
-                    Q: {streamingCard.question}
-                  </p>
-                  <span className="shrink-0 animate-pulse rounded-full bg-[#c9f24a]/15 px-2 py-0.5 text-[11px] font-medium text-[#c9f24a]">
-                    {streamingCard.answerType || 'Live'}
-                  </span>
-                </div>
-                {streamingCard.answer ? (
-                  <FormattedAnswer text={streamingCard.answer} />
-                ) : (
-                  <p className="text-base text-zinc-400">Thinking...</p>
-                )}
-              </div>
-            )}
-
-            {qaCards.map((card, idx) => (
-              <div
-                key={card.id}
-                className={`rounded-2xl border p-4 backdrop-blur-xl sm:p-6 ${
-                  idx === 0 && !streamingCard
-                    ? 'border-[#c9f24a]/35 bg-[#1b1529]/90 shadow-[0_12px_36px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.12)]'
-                    : 'border-white/10 bg-[#1b1529]/60 opacity-85'
-                }`}
-              >
-                <div className="mb-3 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
-                  <p className="line-clamp-2 text-xs font-medium text-emerald-300/90">
-                    Q: {card.question}
-                  </p>
-                  <span className="shrink-0 text-[10px] text-zinc-500">
-                    {card.answerType || card.modelUsed}
-                  </span>
-                </div>
-                <FormattedAnswer text={card.answer} />
-              </div>
-            ))}
-
-            {!streamingCard && qaCards.length === 0 && (
-              <div className="flex min-h-[42dvh] flex-1 items-center justify-center rounded-2xl border border-dashed border-white/15 bg-[#0c0814]/45 p-8 text-center text-sm text-zinc-400">
-                Ready for {activeSession.company}. Tap <strong>Start Listening</strong> below—answers appear here automatically.
-              </div>
-            )}
-          </section>
-
-          {/* Compact Secondary Panel: Live Transcript (Compact strip on mobile, Left 4 cols on desktop) */}
-          <section className="order-2 flex flex-col rounded-2xl border border-white/10 bg-[#1b1529]/65 p-3 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-xl lg:order-1 lg:col-span-4 lg:p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                {captureTabAudio ? 'Meeting tab' : 'Live Hearing'}
-              </span>
-              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
-                <div
-                  className="h-full bg-[#c9f24a] shadow-[0_0_8px_#c9f24a] transition-all duration-75"
-                  style={{ width: `${Math.round((captureTabAudio ? tabLevel : micLevel) * 100)}%` }}
-                />
-              </div>
-            </div>
-
-            {captureTabAudio && (
-              <div className="mb-2 text-xs text-zinc-400">
-                <div className="flex items-center justify-between">
-                  Your mic
-                  <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
-                    <div className="h-full bg-sky-400" style={{ width: `${Math.round(micLevel * 100)}%` }} />
-                  </div>
-                </div>
-                {micNote && <p className="mt-1 text-amber-200">{micNote}</p>}
-              </div>
-            )}
-            <div className="max-h-24 flex-1 space-y-1.5 overflow-y-auto text-xs lg:max-h-[65vh]">
-              {currentLive && (
-                <div className="rounded-xl border border-[#c9f24a]/30 bg-[#c9f24a]/10 p-2 text-zinc-100">
-                  <span className="mr-1.5 text-[10px] font-bold uppercase text-[#c9f24a]">
-                    {detectedSpeaker === 'ME' ? 'You' : 'Live'}
-                  </span>
-                  {currentLive}
-                </div>
-              )}
-
-              {[...transcript.committedTurns].reverse().map((turn) => (
-                <div
-                  key={turn.id}
-                  className={`rounded-xl p-2 text-xs ${
-                    turn.speaker === 'ME'
-                      ? 'border border-sky-400/20 bg-sky-950/35 text-sky-200'
-                      : 'border border-white/10 bg-[#0c0814]/80 text-zinc-300'
-                  }`}
-                >
-                  <span className="mr-1.5 font-semibold uppercase text-zinc-400">
-                    [{turn.speaker === 'ME' ? 'You' : 'Interviewer'}]
-                  </span>
-                  {turn.text}
-                </div>
-              ))}
-
-              {!currentLive && transcript.committedTurns.length === 0 && (
-                <p className="text-xs text-zinc-500">
-                  Waiting for speech...
-                </p>
-              )}
-            </div>
-          </section>
-        </main>
-
-        <footer className="fixed inset-x-0 bottom-0 border-t border-white/10 bg-[#0c0814]/90 p-3 backdrop-blur-xl">
-          <div className="mx-auto max-w-4xl space-y-2">
-            <input
-              type="text"
-              value={manualInput}
-              onChange={(e) => setManualInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleManualSend();
-              }}
-              placeholder="Enter a message or leave blank and tap Answer Now..."
-              className="w-full rounded-xl border border-white/15 bg-[#1b1529] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-400 focus:border-[#c9f24a] focus:outline-none"
-            />
-
-            <div className="grid grid-cols-4 gap-2">
-              <button
-                type="button"
-                onClick={isRunning ? stopSession : startLiveSession}
-                className={`rounded-xl py-2.5 text-xs font-semibold transition sm:text-sm ${
-                  isRunning
-                    ? 'bg-red-600 text-white hover:bg-red-500'
-                    : 'bg-[#c9f24a] text-zinc-950 shadow-[0_0_20px_rgba(201,242,74,0.28)] hover:brightness-105'
-                }`}
-              >
-                {isRunning ? 'Stop' : 'Start Listening'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPaused((p) => !p)}
-                className={`rounded-xl border py-2.5 text-xs font-semibold transition sm:text-sm ${
-                  paused
-                    ? 'border-[#ffd23f] bg-[#ffd23f]/20 text-[#ffd23f]'
-                    : 'border-white/15 bg-[#1b1529] text-zinc-200 hover:border-white/30'
-                }`}
-              >
-                {paused ? 'Resume Auto' : 'My Turn'}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleManualSend}
-                className="rounded-xl bg-sky-500 py-2.5 text-xs font-semibold text-white hover:bg-sky-400 sm:text-sm"
-              >
-                Answer Now
-              </button>
-
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="rounded-xl border border-violet-400/40 bg-violet-500/20 py-2.5 text-xs font-semibold text-violet-200 hover:bg-violet-500/30 sm:text-sm"
-              >
-                Snap Code
-              </button>
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handlePhotoSnap}
-                className="hidden"
-              />
-            </div>
-          </div>
-        </footer>
-      </div>
+        onAnswer={question => triggerAnswer(question, { force: true })}
+        onRefine={(card, action) => triggerAnswer(card.question, {
+          force: true, refinement: { action, answer: card.answer },
+        })}
+        onSolve={coding => triggerAnswer(coding.question, { force: true, coding })}
+        onPreferences={next => persistWorkspace(prev => ({
+          ...prev,
+          sessions: prev.sessions.map(session => session.id === activeSession.id
+            ? { ...session, ...next } : session),
+        }))}
+      />
     );
   }
 

@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { selectStrategy, strategyInstruction } from '@/lib/answer-strategy';
 import { shouldTriggerAnswer } from '@/lib/question-gate';
 import { POST } from '@/app/api/answer/route';
+import { readRefinement, refinements, type RefinementAction } from '@/lib/refinement';
 
 const generate = vi.hoisted(() => vi.fn());
 vi.mock('@google/genai', () => ({
@@ -60,4 +61,30 @@ it('uses a single generation request with the chosen guidance and returns the la
   expect(generate.mock.calls[0][0].config.systemInstruction).toContain('plain English');
   expect(generate.mock.calls[0][0].config.systemInstruction).toContain('20–40 words');
   expect(generate.mock.calls[0][0].config.maxOutputTokens).toBe(250);
+});
+
+it.each(Object.keys(refinements) as RefinementAction[])('applies %s to the selected answer only', async action => {
+  generate.mockResolvedValueOnce([{ text: 'Revised answer' }]);
+  const response = await POST(new Request('http://localhost/api/answer', {
+    method: 'POST',
+    headers: { 'x-gemini-key': 'test' },
+    body: JSON.stringify({
+      question: 'Why?',
+      refinement: { action, answer: 'Selected answer about Redis' },
+      conversation: { recent: [{ speaker: 'ME', text: 'Unrelated later conversation' }] },
+    }),
+  }));
+  expect(await response.text()).toBe('Revised answer');
+  expect(response.headers.get('X-Answer-Type')).toBe(action);
+  const request = generate.mock.calls.at(-1)![0];
+  expect(request.config.systemInstruction).toContain(refinements[action]);
+  expect(request.contents[0].parts[0].text).toContain('Selected answer about Redis');
+  expect(request.contents[0].parts[0].text).not.toContain('Unrelated later conversation');
+  if (action === 'Code') expect(request.config.maxOutputTokens).toBe(1400);
+});
+
+it('limits revision inputs and rejects unknown actions', () => {
+  expect(readRefinement({ action: 'constructor', answer: 'x' })).toBeUndefined();
+  expect(readRefinement({ action: 'Example', answer: '  ' })).toBeUndefined();
+  expect(readRefinement({ action: 'Shorter', answer: 'x'.repeat(9000) })?.answer).toHaveLength(8000);
 });

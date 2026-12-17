@@ -1,10 +1,9 @@
 import { NextResponse } from 'next/server';
+import { reserveGemini } from '@/lib/server-usage';
 import { GoogleGenAI } from '@google/genai';
 
 export async function POST(request: Request) {
   try {
-    const headerKey = request.headers.get('x-gemini-key')?.trim();
-    const apiKey = process.env.GEMINI_API_KEY?.trim() || headerKey;
 
     const body = (await request.json()) as {
       base64?: string;
@@ -22,12 +21,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ text });
     }
 
-    if (!apiKey) {
-      return NextResponse.json(
-        { error: 'GEMINI_API_KEY required to parse PDFs.' },
-        { status: 500 }
-      );
-    }
+    const apiKey = await reserveGemini(request, 'pdf');
+    if (apiKey instanceof Response) return apiKey;
 
     const ai = new GoogleGenAI({
       apiKey,
@@ -36,6 +31,7 @@ export async function POST(request: Request) {
 
     const result = await ai.models.generateContent({
       model: 'gemini-3.5-flash-lite',
+      config: { maxOutputTokens: 8000 },
       contents: [
         {
           role: 'user',

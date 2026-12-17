@@ -1,17 +1,11 @@
 import { NextResponse } from 'next/server';
+import { reserveGemini } from '@/lib/server-usage';
 import { GoogleGenAI } from '@google/genai';
 
 export async function POST(request: Request) {
   try {
-    const headerKey = request.headers.get('x-gemini-key')?.trim();
-    const apiKey = process.env.GEMINI_API_KEY?.trim() || headerKey;
-
-    if (!apiKey) {
-      return NextResponse.json(
-        { error: 'GEMINI_API_KEY is not configured on the server.' },
-        { status: 500 }
-      );
-    }
+    const apiKey = await reserveGemini(request, 'live');
+    if (apiKey instanceof Response) return apiKey;
 
     const ai = new GoogleGenAI({
       apiKey,

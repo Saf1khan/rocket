@@ -1,4 +1,5 @@
 'use client';
+import { aiFetch } from '@/lib/ai-fetch';
 
 import { useEffect, useRef, useState } from 'react';
 import { fieldLimit, profileFields, profileKeys, readProfile, type CandidateProfile } from '@/lib/candidate-profile';
@@ -23,7 +24,7 @@ export function CandidateProfileEditor({ resume, apiKey, onSave }: {
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (apiKey?.trim()) headers['x-gemini-key'] = apiKey.trim();
-      const response = await fetch('/api/profile', {
+      const response = await aiFetch('/api/profile', {
         method: 'POST', headers, signal: controller.signal,
         body: JSON.stringify({ resume: resume.content }),
       });

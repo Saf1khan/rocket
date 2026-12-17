@@ -1,13 +1,25 @@
 'use client';
+import { aiFetch } from '@/lib/ai-fetch';
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CodingRequest } from '@/lib/coding';
+import type { User } from '@supabase/supabase-js';
+import { cloudClient } from '@/lib/cloud';
+import { Account } from '@/components/account';
+import { UsagePanel } from '@/components/usage-panel';
+import { SessionHistory } from '@/components/session-history';
+import { MockInterview } from '@/components/mock-interview';
+import { historyStore, SessionRecorder, type SessionReview } from '@/lib/session-history';
+import { useWorkspace } from '@/components/use-workspace';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
-import { candidateChannel, connectChannel } from '@/lib/audio-channel';
+import { candidateChannel, connectChannel, requestAudio } from '@/lib/audio-channel';
 import { AnswerScheduler } from '@/lib/answer-scheduler';
 import { ConversationMemory } from '@/lib/conversation-memory';
 import { CandidateProfileEditor } from '@/components/candidate-profile-editor';
 import { AnswerPreferences } from '@/components/answer-preferences';
-import { resolvePreferences, tones, lengths, type Preferences } from '@/lib/answer-preferences';
+import { resolvePreferences, type Preferences } from '@/lib/answer-preferences';
+import { InterviewStudio, type QaCard } from '@/components/interview-studio';
+import type { Refinement } from '@/lib/refinement';
 import { extractCustomVocabulary } from '@/lib/prompts';
 import {
   INITIAL_TRANSCRIPT_STATE,
@@ -16,20 +28,18 @@ import {
   getTriggerDelayMs,
   isSelfEchoOfAnswer,
   type TranscriptState,
+  type LiveTranscriptEvent,
 } from '@/lib/question-gate';
 import { GeminiLiveTranscriber } from '@/lib/live-transcribe';
 import {
   buildVoiceProfile,
   classifySpeakerChunk,
-  type VoiceProfile,
 } from '@/lib/voiceprint';
 import {
   createNewSession,
   createSavedDocument,
   createSavedResume,
   type InterviewSession,
-  type SavedDocument,
-  type SavedResume,
   type SessionType,
 } from '@/lib/sessions';
 import {
@@ -37,7 +47,6 @@ import {
   type MeniscusTabItem,
 } from '@/components/ui/meniscus-liquid-tab-bar';
 
-const STORE_KEY = 'rocket_workspace_v3';
 
 type DashboardTab = 'sessions' | 'resumes' | 'documents' | 'voice';
 
@@ -138,112 +147,9 @@ const DASHBOARD_TABS: MeniscusTabItem[] = [
   },
 ];
 
-interface QaCard {
-  id: string;
-  question: string;
-  answer: string;
-  modelUsed: string;
-  answerType?: string;
-  timestamp: number;
-}
 
-interface WorkspaceData {
-  resumes: SavedResume[];
-  documents: SavedDocument[];
-  sessions: InterviewSession[];
-  voiceProfile: VoiceProfile | null;
-  voiceThreshold: number;
-  byokKey: string;
-}
 
-const DEFAULT_WORKSPACE: WorkspaceData = {
-  resumes: [],
-  documents: [],
-  sessions: [],
-  voiceProfile: null,
-  voiceThreshold: 0.72,
-  byokKey: '',
-};
 
-function renderFormattedLine(line: string, idx: number) {
-  const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return (
-    <p key={idx} className="leading-relaxed">
-      {parts.map((part, i) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return (
-            <strong key={i} className="font-semibold text-white">
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
-        if (part.startsWith('`') && part.endsWith('`')) {
-          return (
-            <code
-              key={i}
-              className="rounded bg-[#0c0814] px-1.5 py-0.5 font-mono text-sm text-[#c9f24a]"
-            >
-              {part.slice(1, -1)}
-            </code>
-          );
-        }
-        return <span key={i}>{part}</span>;
-      })}
-    </p>
-  );
-}
-
-function FormattedAnswer({ text }: { text: string }) {
-  const blocks = text.split(/(```[\s\S]*?```)/g);
-  return (
-    <div className="space-y-2 text-base text-zinc-200 sm:text-lg">
-      {blocks.map((block, bIdx) => {
-        if (block.startsWith('```') && block.endsWith('```')) {
-          const code = block.replace(/^```[^\n]*\n?/, '').replace(/```$/, '');
-          return (
-            <pre
-              key={bIdx}
-              className="overflow-x-auto rounded-lg border border-white/10 bg-[#0c0814] p-3 font-mono text-sm text-[#c9f24a]"
-            >
-              <code>{code}</code>
-            </pre>
-          );
-        }
-        return (
-          <div key={bIdx} className="space-y-1.5">
-            {block
-              .split('\n')
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .map((line, lIdx) => renderFormattedLine(line, lIdx))}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-async function compressImageFile(
-  file: File
-): Promise<{ base64: string; mimeType: string }> {
-  const bitmap = await createImageBitmap(file);
-  const maxDim = 1280;
-  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-  const width = Math.round(bitmap.width * scale);
-  const height = Math.round(bitmap.height * scale);
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable');
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-  const base64 = dataUrl.split(',')[1] || '';
-  return { base64, mimeType: 'image/jpeg' };
-}
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -258,14 +164,38 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 export default function RocketCopilotApp() {
+  const [user, setUser] = useState<User | null>();
+  useEffect(() => {
+    const client = cloudClient();
+    if (!client) {
+      queueMicrotask(() => setUser(null));
+      return;
+    }
+    const { data } = client.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+    });
+    return () => data.subscription.unsubscribe();
+  }, []);
+  if (user === undefined) return <p role="status" className="p-6">Opening Rocket…</p>;
+  return <WorkspaceApp key={user?.id ?? 'guest'} user={user} />;
+}
+
+function WorkspaceApp({ user }: { user: User | null }) {
   const reducedMotion = useReducedMotion();
 
-  const [workspace, setWorkspace] = useState<WorkspaceData>(DEFAULT_WORKSPACE);
+  const { workspace, persistWorkspace, status: syncStatus, warning, refresh, copyGuest } = useWorkspace(user?.id);
   const [activeTab, setActiveTab] = useState<DashboardTab>('sessions');
   const [typeFilter, setTypeFilter] = useState<'all' | SessionType>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'past'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const recorder = useRef<SessionRecorder | null>(null);
+  const historyOwner = user?.id ?? 'guest';
+  const [saveText, setSaveText] = useState(false);
+  const [freePractice, setFreePractice] = useState(false);
+  const [history, setHistory] = useState<SessionReview | 'list' | null>(null);
+  const [historyError, setHistoryError] = useState('');
+  const [finishing, setFinishing] = useState(false);
   const [showKeyInput, setShowKeyInput] = useState(false);
 
   // 2-Step ParakeetAI-Style Create Session Modal
@@ -312,7 +242,6 @@ export default function RocketCopilotApp() {
   const [qaCards, setQaCards] = useState<QaCard[]>([]);
   const [streamingCard, setStreamingCard] = useState<QaCard | null>(null);
   const [answerMeta, setAnswerMeta] = useState('');
-  const [manualInput, setManualInput] = useState('');
 
   const workspaceRef = useRef(workspace);
   const pausedRef = useRef(paused);
@@ -325,7 +254,6 @@ export default function RocketCopilotApp() {
   const [micNote, setMicNote] = useState('');
   const candidateRef = useRef<GeminiLiveTranscriber | null>(null);
   const captureId = useRef(0);
-  const answersScrollRef = useRef<HTMLDivElement | null>(null);
 
   const activeSession = workspace.sessions.find((s) => s.id === activeSessionId);
 
@@ -356,35 +284,9 @@ export default function RocketCopilotApp() {
   const [memory] = useState(() => new ConversationMemory());
   const [detector] = useState(() => new QuestionDetector());
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    queueMicrotask(() => {
-      try {
-        const raw = localStorage.getItem(STORE_KEY) || localStorage.getItem('rocket_workspace_v2');
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<WorkspaceData>;
-          setWorkspace({ ...DEFAULT_WORKSPACE, ...parsed });
-        }
-      } catch {
-        // ignore invalid storage
-      }
-    });
-  }, []);
-
-  const persistWorkspace = (updater: (prev: WorkspaceData) => WorkspaceData) => {
-    setWorkspace((prev) => {
-      const next = updater(prev);
-      try {
-        localStorage.setItem(STORE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
 
   const getCurrentTurnSpeaker = useCallback((): 'ME' | 'INTERVIEWER' => {
     const recentVotes = speakerVotesRef.current.slice(-8);
@@ -396,12 +298,13 @@ export default function RocketCopilotApp() {
   const triggerAnswer = useCallback(
     async (
       questionText: string,
-      opts?: { force?: boolean; imageBase64?: string; imageMimeType?: string }
+      opts?: { force?: boolean; coding?: CodingRequest; refinement?: Refinement }
     ) => {
       const cleanQ = questionText.trim();
-      if (!cleanQ && !opts?.imageBase64) return;
+      const coding = opts?.coding;
+      if (!cleanQ && !coding?.imageBase64) return;
       if (!opts?.force && pausedRef.current) return;
-      const exchange = memory.capture(cleanQ);
+      const exchange = coding ? undefined : memory.capture(cleanQ);
       const requestedAt = performance.now();
       const elapsed = () => ((performance.now() - requestedAt) / 1000).toFixed(1);
       return scheduler.submit(cleanQ, async (signal) => {
@@ -414,25 +317,32 @@ export default function RocketCopilotApp() {
         const cardId = `qa_${Date.now()}`;
         setStreamingCard({
           id: cardId,
-          question: cleanQ || 'Screen / Code Photo Analysis',
+          question: cleanQ || 'Screenshot problem',
+          language: coding?.language,
           answer: '',
           modelUsed: sess?.model || 'gemini-3.5-flash-lite',
           timestamp: Date.now(),
         });
         setAnswerMeta('Generating...');
-        answersScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (ws.byokKey.trim()) headers['x-gemini-key'] = ws.byokKey.trim();
 
         try {
-          const res = await fetch('/api/answer', {
+          const res = await aiFetch('/api/answer', {
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify({
+            body: JSON.stringify(coding ? {
               question: cleanQ,
-              conversation: exchange.context(),
+              coding: { language: coding.language, previous: coding.previous },
+              imageBase64: coding.imageBase64,
+              imageMimeType: coding.imageBase64 ? 'image/jpeg' : undefined,
+              model: sess?.model,
+            } : {
+              question: cleanQ,
+              refinement: opts?.refinement,
+              conversation: exchange?.context(),
               resume: resume?.profile ? '' : resume?.content || '',
               profile: resume?.profile,
               documents: doc?.content || '',
@@ -440,8 +350,6 @@ export default function RocketCopilotApp() {
               sessionType: sess?.sessionType || 'interview',
               ...resolvePreferences(sess?.responseStyle, sess?.speakingStyle),
               model: sess?.model || 'gemini-3.5-flash-lite',
-              imageBase64: opts?.imageBase64,
-              imageMimeType: opts?.imageMimeType,
             }),
           });
 
@@ -477,7 +385,8 @@ export default function RocketCopilotApp() {
               }
               setStreamingCard({
                 id: cardId,
-                question: cleanQ || 'Screen / Code Photo Analysis',
+                question: cleanQ || 'Screenshot problem',
+                language: coding?.language,
                 answer: accumulated,
                 answerType,
                 modelUsed,
@@ -488,16 +397,18 @@ export default function RocketCopilotApp() {
 
           const finalTrimmed = accumulated.trim();
           if (finalTrimmed && !finalTrimmed.startsWith('[SKIP]')) {
-            exchange.answered(finalTrimmed);
+            if (!opts?.refinement) exchange?.answered(finalTrimmed);
             const doneCard: QaCard = {
               id: cardId,
-              question: cleanQ || 'Screen / Code Photo Analysis',
+              question: cleanQ || 'Screenshot problem',
+              language: coding?.language,
               answer: finalTrimmed,
               answerType,
               modelUsed,
               timestamp: Date.now(),
             };
             setStreamingCard(null);
+            recorder.current?.recordAnswer(doneCard);
             qaCardsRef.current = [doneCard, ...qaCardsRef.current].slice(0, 20);
             setQaCards(qaCardsRef.current);
             setAnswerMeta(`First text ${firstText || elapsed()}s · Total ${elapsed()}s · ${modelUsed}`);
@@ -557,10 +468,13 @@ export default function RocketCopilotApp() {
   }, [scheduler, transcript.activeTurnText, transcript.interimText, paused, status, captureTabAudio, getCurrentTurnSpeaker, considerQuestion]);
 
   const stopSession = useCallback(() => {
+    recorder.current?.listening(false);
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     scheduler.stop();
     detector.reset();
     setStreamingCard(null);
+    setPaused(false);
+    setAnswerMeta('');
     captureId.current++;
     candidateRef.current?.stop();
     candidateRef.current = null;
@@ -594,7 +508,8 @@ export default function RocketCopilotApp() {
     setStatus('stopped');
   }, [scheduler, detector]);
 
-  const startLiveSession = async () => {
+  const startLiveSession = async (dictate?: (event: LiveTranscriptEvent) => void) => {
+    const useTab = captureTabAudio && !dictate;
     const id = ++captureId.current;
     const current = () => captureId.current === id;
     const keep = (stream: MediaStream) => {
@@ -617,31 +532,14 @@ export default function RocketCopilotApp() {
       speakerVotesRef.current = [];
 
       let tabStream: MediaStream | null = null;
-      if (captureTabAudio) {
-        if (!navigator.mediaDevices?.getDisplayMedia) {
-          throw new Error('Tab capture unavailable. Use a supported browser or disable Tab Audio.');
-        }
-        tabStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      if (useTab) {
+        tabStream = await requestAudio('tab');
         if (!keep(tabStream)) return;
         const track = tabStream.getAudioTracks()[0];
-        if (!track || track.readyState !== 'live') {
-          throw new Error('Select the meeting tab and enable Share tab audio, then try again.');
-        }
-        const surface = tabStream.getVideoTracks()[0]?.getSettings().displaySurface;
-        if (surface && surface !== 'browser') {
-          throw new Error('Choose a browser tab to isolate meeting audio.');
-        }
         track.onended = () => fail('Tab audio ended. Restart listening to share the meeting tab again.');
-        tabStream.getVideoTracks().forEach(t => t.stop());
       }
 
-      const micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      const micStream = await requestAudio('mic');
       if (!keep(micStream)) return;
 
       const audioCtx = new AudioContext();
@@ -655,7 +553,7 @@ export default function RocketCopilotApp() {
       const micTrack = micStream.getAudioTracks()[0];
       micTrack.onended = () => {
         if (!current()) return;
-        if (!captureTabAudio) return fail('Microphone disconnected. Reconnect and start listening again.');
+        if (!useTab) return fail('Microphone disconnected. Reconnect and start listening again.');
         candidateRef.current?.stop();
         candidateRef.current = null;
         setMicLevel(0);
@@ -680,6 +578,7 @@ export default function RocketCopilotApp() {
         {
           onStatusChange: (nextStatus, detail) => {
             if (!current()) return;
+            recorder.current?.listening(nextStatus === 'listening');
             if (nextStatus === 'error') return fail(detail || 'Transcription stopped. Restart listening.');
             setStatus(nextStatus);
             if (nextStatus === 'listening') {
@@ -695,9 +594,10 @@ export default function RocketCopilotApp() {
             }
           },
           onTranscript: (evt) => {
-            const turnSpeaker = captureTabAudio ? 'INTERVIEWER' :
+            if (!current() || transcriberRef.current !== transcriber) return;
+            if (dictate) return dictate(evt);
+            const turnSpeaker = useTab ? 'INTERVIEWER' :
               pausedRef.current ? 'ME' : getCurrentTurnSpeaker();
-            if (transcriberRef.current !== transcriber) return;
             const before = transcriptRef.current;
             const next = applySmartTranscriptEvent(before, { ...evt, speaker: turnSpeaker });
             transcriptRef.current = next;
@@ -706,13 +606,16 @@ export default function RocketCopilotApp() {
             if (evt.turnComplete) {
               const turn = next.committedTurns !== before.committedTurns
                 ? next.committedTurns.at(-1) : undefined;
-              if (turn) memory.record(turn);
+              if (turn) {
+                memory.record(turn);
+                recorder.current?.recordTurn(turn);
+              }
               const completed = turn?.text;
               if (
                 completed &&
                 sess?.autoAnswer &&
                 !pausedRef.current &&
-                (turnSpeaker !== 'ME' || !ws.voiceProfile || captureTabAudio)
+                (turnSpeaker !== 'ME' || !ws.voiceProfile || useTab)
               ) {
                 considerQuestion(completed, true);
               } else {
@@ -724,7 +627,7 @@ export default function RocketCopilotApp() {
           },
         },
         ws.byokKey,
-        captureTabAudio ? 'tab' : 'mic'
+        useTab ? 'tab' : 'mic'
       );
 
       transcriberRef.current = transcriber;
@@ -732,7 +635,7 @@ export default function RocketCopilotApp() {
       connectChannel(audioCtx, tabStream ?? micStream, tabStream ? setTabLevel : setMicLevel, pcm => {
         if (!current()) return;
         transcriber.sendPcmChunk(pcm);
-        if (tabStream) return;
+        if (tabStream || dictate) return;
         const pcmInt16 = new Int16Array(pcm);
         const cls = classifySpeakerChunk(
           pcmInt16,
@@ -764,7 +667,10 @@ export default function RocketCopilotApp() {
             const next = mergeCandidate(transcriptRef.current, event);
             if (next === transcriptRef.current) return;
             const turn = next.committedTurns.at(-1);
-            if (turn) memory.record(turn);
+            if (turn) {
+              memory.record(turn);
+              recorder.current?.recordTurn(turn);
+            }
             transcriptRef.current = next;
             setTranscript(next);
           },
@@ -817,6 +723,16 @@ export default function RocketCopilotApp() {
     return () => stopSession();
   }, [stopSession]);
 
+  useEffect(() => {
+    if (activeSessionId && !activeSession) {
+      queueMicrotask(() => {
+        stopSession();
+        memory.reset();
+        setActiveSessionId(null);
+      });
+    }
+  }, [activeSessionId, activeSession, memory, stopSession]);
+
   const handleVoiceEnrollment = async () => {
     setEnrolling(true);
     setEnrollProgress(0);
@@ -867,7 +783,7 @@ export default function RocketCopilotApp() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (workspace.byokKey.trim()) headers['x-gemini-key'] = workspace.byokKey.trim();
 
-      const res = await fetch('/api/parse-job', {
+      const res = await aiFetch('/api/parse-job', {
         method: 'POST',
         headers,
         body: JSON.stringify({ url: jobLinkUrl.trim() }),
@@ -901,7 +817,7 @@ export default function RocketCopilotApp() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (workspace.byokKey.trim()) headers['x-gemini-key'] = workspace.byokKey.trim();
 
-      const res = await fetch('/api/extract', {
+      const res = await aiFetch('/api/extract', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -948,6 +864,7 @@ export default function RocketCopilotApp() {
   };
 
   const openCreateModal = () => {
+    setSaveText(false);
     setModalStep(1);
     setJobLinkError('');
     setFormResumeId((prev) => workspace.resumes.some(r => r.id === prev) ? prev : workspace.resumes[0]?.id || '');
@@ -972,343 +889,126 @@ export default function RocketCopilotApp() {
       sessions: [newSess, ...prev.sessions],
     }));
     setShowCreateModal(false);
-    launchSession(newSess.id);
+    launchSession(newSess.id, saveText);
   };
 
-  function launchSession(id: string) {
+  function launchSession(id: string, retain = false) {
+    setFreePractice(false);
+    recorder.current = new SessionRecorder();
+    recorder.current.setRetention(retain);
+    setSaveText(retain);
+    setHistoryError('');
     memory.reset();
+    setStatusNote('');
+    setStatus('idle');
     qaCardsRef.current = [];
     latestDisplayedAnswerRef.current = '';
     setQaCards([]);
     setAnswerMeta('');
     setPaused(false);
-    setManualInput('');
     transcriptRef.current = INITIAL_TRANSCRIPT_STATE;
     setTranscript(INITIAL_TRANSCRIPT_STATE);
     setActiveSessionId(id);
   }
 
-  const handlePhotoSnap = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      setAnswerMeta('Compressing image...');
-      const { base64, mimeType } = await compressImageFile(file);
-      const recentText =
-        transcript.activeTurnText ||
-        transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text ||
-        '';
-      await triggerAnswer(recentText, {
-        force: true,
-        imageBase64: base64,
-        imageMimeType: mimeType,
-      });
-    } catch (err) {
-      setAnswerMeta(err instanceof Error ? err.message : 'Image upload failed');
+  async function finishSession(session: InterviewSession) {
+    if (!recorder.current) return;
+    stopSession();
+    const review = recorder.current.finish(session);
+    recorder.current = null;
+    memory.reset();
+    qaCardsRef.current = [];
+    setQaCards([]);
+    transcriptRef.current = INITIAL_TRANSCRIPT_STATE;
+    setTranscript(INITIAL_TRANSCRIPT_STATE);
+    if (review) {
+      setFinishing(true);
+      try {
+        await historyStore.save(historyOwner, review);
+      } catch {
+        setHistoryError('This review could not be saved. Export it before closing.');
+      } finally {
+        setFinishing(false);
+      }
+      persistWorkspace(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => s.id === session.id ? { ...s, status: 'past' } : s),
+      }));
+      setHistory(review);
+      setStatusFilter('all');
     }
-  };
+    setActiveSessionId(null);
+  }
 
-  const handleManualSend = () => {
-    const text =
-      manualInput.trim() ||
-      transcript.activeTurnText ||
-      transcript.interimText ||
-      transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text ||
-      '';
-    if (!text) return;
-    setManualInput('');
-    triggerAnswer(text, { force: true });
-  };
 
-  // ================= LIVE INTERVIEW TELEPROMPTER STUDIO (MENISCUS DARK) =================
+  const account = <Account user={user} workspace={workspace} status={syncStatus}
+    onImport={copyGuest} onRefresh={refresh} />;
+  if (syncStatus === 'loading') return <p role="status" className="p-6">Opening workspace…</p>;
+  if (syncStatus === 'unavailable') return (
+    <main className="mx-auto max-w-lg space-y-4 p-8">
+      <h1 className="text-xl font-semibold">Couldn’t load your workspace</h1>
+      <p>Check your connection and database setup. No cloud data was replaced.</p>
+      <button className="mr-3 rounded-lg border p-2" onClick={() => refresh()}>Retry</button>
+      {account}
+    </main>
+  );
+  if (finishing) return <p role="status" className="p-6">Saving local review…</p>;
+  if (activeSession?.sessionType === 'mock' && !freePractice) {
+    return <MockInterview key={activeSession.id} session={activeSession}
+      resume={workspace.resumes.find(r => r.id === activeSession.resumeId)}
+      apiKey={workspace.byokKey} status={status} level={micLevel} note={statusNote}
+      onStartMic={startLiveSession} onStopMic={stopSession}
+      onRound={round => recorder.current?.recordRound(round)}
+      onExit={() => finishSession(activeSession)} onStudio={() => setFreePractice(true)}
+      saveText={saveText} onRetention={enabled => {
+        recorder.current?.setRetention(enabled);
+        setSaveText(enabled);
+      }} />;
+  }
   if (activeSession) {
-    const isRunning =
-      status === 'connecting' || status === 'listening' || status === 'reconnecting';
-    const currentLive = transcript.activeTurnText || transcript.interimText;
-    const preferences = resolvePreferences(activeSession.responseStyle, activeSession.speakingStyle);
-
+    const lastQuestion = transcript.activeTurnText || transcript.interimText ||
+      transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text || '';
     return (
-      <div
-        className="flex min-h-dvh flex-col text-zinc-100"
-        style={{
-          background:
-            'radial-gradient(88% 52% at 50% 4%, #342846, transparent 76%), linear-gradient(180deg, #2b2138, #110c18)',
+      <InterviewStudio
+        key={activeSession.id}
+        session={activeSession}
+        apiKey={workspace.byokKey}
+        resumeName={workspace.resumes.find(r => r.id === activeSession.resumeId)?.name}
+        status={status}
+        note={statusNote}
+        micNote={micNote}
+        paused={paused}
+        tabAudio={captureTabAudio}
+        voiceId={Boolean(workspace.voiceProfile)}
+        speaker={detectedSpeaker}
+        micLevel={micLevel}
+        tabLevel={tabLevel}
+        transcript={transcript}
+        cards={qaCards}
+        streaming={streamingCard}
+        meta={answerMeta}
+        lastQuestion={lastQuestion}
+        onTabAudio={setCaptureTabAudio}
+        onListen={() => startLiveSession()}
+        onStop={stopSession}
+        onPause={() => setPaused(p => !p)}
+        onExit={() => finishSession(activeSession)}
+        saveText={saveText}
+        onRetention={enabled => {
+          recorder.current?.setRetention(enabled);
+          setSaveText(enabled);
         }}
-      >
-        <header className="flex items-center justify-between border-b border-white/10 bg-[#1b1529]/75 px-4 py-3 backdrop-blur-xl">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                stopSession();
-                memory.reset();
-                setActiveSessionId(null);
-              }}
-              className="rounded-xl border border-white/15 bg-[#0c0814]/80 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/30"
-            >
-              ← Sessions
-            </button>
-            <div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    status === 'listening'
-                      ? 'animate-pulse bg-[#c9f24a] shadow-[0_0_10px_#c9f24a]'
-                      : isRunning
-                      ? 'bg-[#ffd23f]'
-                      : 'bg-zinc-600'
-                  }`}
-                />
-                <h1 className="text-sm font-semibold text-white">
-                  {activeSession.company} · {activeSession.role}
-                </h1>
-              </div>
-              <p className="text-[11px] text-zinc-400">
-                {paused ? 'Paused (Your Turn)' : status}
-                {workspace.voiceProfile && !captureTabAudio
-                  ? ` · Voice ID: ${
-                      detectedSpeaker === 'ME'
-                        ? 'You (Ignored)'
-                        : detectedSpeaker === 'INTERVIEWER'
-                        ? 'Interviewer'
-                        : 'Ready'
-                    }`
-                  : ''}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            <label className="hidden items-center gap-1.5 text-xs text-zinc-300 sm:flex">
-              <input
-                type="checkbox"
-                disabled={isRunning}
-                checked={captureTabAudio}
-                onChange={(e) => setCaptureTabAudio(e.target.checked)}
-                className="accent-[#c9f24a]"
-              />
-              Tab Audio
-            </label>
-            <span className="rounded-full border border-[#c9f24a]/35 bg-[#c9f24a]/10 px-2.5 py-1 text-xs font-medium text-[#c9f24a]">
-              {activeSession.autoAnswer ? 'Auto-Answer ON' : 'Manual Mode'}
-            </span>
-          </div>
-        </header>
-
-        <main className="mx-auto grid w-full max-w-6xl flex-1 gap-3 p-3 pb-36 sm:p-4 lg:grid-cols-12 lg:gap-4">
-          {/* Primary Larger Panel: AI Teleprompter Answers (Top on mobile, Right 8 cols on desktop) */}
-          <section
-            ref={answersScrollRef}
-            className="order-1 flex flex-col gap-3 overflow-y-auto lg:order-2 lg:col-span-8 lg:max-h-[calc(100dvh-11rem)]"
-          >
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                AI Answers
-              </span>
-              <span className="text-xs text-zinc-400">{answerMeta}</span>
-            </div>
-
-            <details className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-zinc-300">
-              <summary className="cursor-pointer">
-                Answer preferences · {lengths[preferences.responseStyle].label} · {tones[preferences.speakingStyle].label}
-              </summary>
-              <div className="mt-3">
-                <AnswerPreferences live value={preferences} onChange={next => {
-                  persistWorkspace(prev => ({
-                    ...prev,
-                    sessions: prev.sessions.map(session => session.id === activeSession.id
-                      ? { ...session, ...next } : session),
-                  }));
-                }} />
-                <p className="mt-2 text-zinc-400">Applies to the next answer and saves for this session.</p>
-              </div>
-            </details>
-
-            {statusNote && (
-              <div
-                className={`rounded-xl border px-3 py-2 text-xs ${
-                  status === 'reconnecting'
-                    ? 'border-amber-400/40 bg-amber-950/50 text-amber-200'
-                    : 'border-red-500/40 bg-red-950/60 text-red-200'
-                }`}
-              >
-                {statusNote}
-              </div>
-            )}
-
-            {streamingCard && (
-              <div className="rounded-2xl border border-[#c9f24a]/50 bg-[#1b1529]/95 p-4 shadow-[0_0_32px_rgba(201,242,74,0.14),inset_0_1px_0_rgba(255,255,255,0.14)] backdrop-blur-xl sm:p-6">
-                <div className="mb-3 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
-                  <p className="line-clamp-2 text-xs font-medium text-[#c9f24a]/90">
-                    Q: {streamingCard.question}
-                  </p>
-                  <span className="shrink-0 animate-pulse rounded-full bg-[#c9f24a]/15 px-2 py-0.5 text-[11px] font-medium text-[#c9f24a]">
-                    {streamingCard.answerType || 'Live'}
-                  </span>
-                </div>
-                {streamingCard.answer ? (
-                  <FormattedAnswer text={streamingCard.answer} />
-                ) : (
-                  <p className="text-base text-zinc-400">Thinking...</p>
-                )}
-              </div>
-            )}
-
-            {qaCards.map((card, idx) => (
-              <div
-                key={card.id}
-                className={`rounded-2xl border p-4 backdrop-blur-xl sm:p-6 ${
-                  idx === 0 && !streamingCard
-                    ? 'border-[#c9f24a]/35 bg-[#1b1529]/90 shadow-[0_12px_36px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.12)]'
-                    : 'border-white/10 bg-[#1b1529]/60 opacity-85'
-                }`}
-              >
-                <div className="mb-3 flex items-start justify-between gap-2 border-b border-white/10 pb-2">
-                  <p className="line-clamp-2 text-xs font-medium text-emerald-300/90">
-                    Q: {card.question}
-                  </p>
-                  <span className="shrink-0 text-[10px] text-zinc-500">
-                    {card.answerType || card.modelUsed}
-                  </span>
-                </div>
-                <FormattedAnswer text={card.answer} />
-              </div>
-            ))}
-
-            {!streamingCard && qaCards.length === 0 && (
-              <div className="flex min-h-[42dvh] flex-1 items-center justify-center rounded-2xl border border-dashed border-white/15 bg-[#0c0814]/45 p-8 text-center text-sm text-zinc-400">
-                Ready for {activeSession.company}. Tap <strong>Start Listening</strong> below—answers appear here automatically.
-              </div>
-            )}
-          </section>
-
-          {/* Compact Secondary Panel: Live Transcript (Compact strip on mobile, Left 4 cols on desktop) */}
-          <section className="order-2 flex flex-col rounded-2xl border border-white/10 bg-[#1b1529]/65 p-3 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-xl lg:order-1 lg:col-span-4 lg:p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                {captureTabAudio ? 'Meeting tab' : 'Live Hearing'}
-              </span>
-              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
-                <div
-                  className="h-full bg-[#c9f24a] shadow-[0_0_8px_#c9f24a] transition-all duration-75"
-                  style={{ width: `${Math.round((captureTabAudio ? tabLevel : micLevel) * 100)}%` }}
-                />
-              </div>
-            </div>
-
-            {captureTabAudio && (
-              <div className="mb-2 text-xs text-zinc-400">
-                <div className="flex items-center justify-between">
-                  Your mic
-                  <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
-                    <div className="h-full bg-sky-400" style={{ width: `${Math.round(micLevel * 100)}%` }} />
-                  </div>
-                </div>
-                {micNote && <p className="mt-1 text-amber-200">{micNote}</p>}
-              </div>
-            )}
-            <div className="max-h-24 flex-1 space-y-1.5 overflow-y-auto text-xs lg:max-h-[65vh]">
-              {currentLive && (
-                <div className="rounded-xl border border-[#c9f24a]/30 bg-[#c9f24a]/10 p-2 text-zinc-100">
-                  <span className="mr-1.5 text-[10px] font-bold uppercase text-[#c9f24a]">
-                    {detectedSpeaker === 'ME' ? 'You' : 'Live'}
-                  </span>
-                  {currentLive}
-                </div>
-              )}
-
-              {[...transcript.committedTurns].reverse().map((turn) => (
-                <div
-                  key={turn.id}
-                  className={`rounded-xl p-2 text-xs ${
-                    turn.speaker === 'ME'
-                      ? 'border border-sky-400/20 bg-sky-950/35 text-sky-200'
-                      : 'border border-white/10 bg-[#0c0814]/80 text-zinc-300'
-                  }`}
-                >
-                  <span className="mr-1.5 font-semibold uppercase text-zinc-400">
-                    [{turn.speaker === 'ME' ? 'You' : 'Interviewer'}]
-                  </span>
-                  {turn.text}
-                </div>
-              ))}
-
-              {!currentLive && transcript.committedTurns.length === 0 && (
-                <p className="text-xs text-zinc-500">
-                  Waiting for speech...
-                </p>
-              )}
-            </div>
-          </section>
-        </main>
-
-        <footer className="fixed inset-x-0 bottom-0 border-t border-white/10 bg-[#0c0814]/90 p-3 backdrop-blur-xl">
-          <div className="mx-auto max-w-4xl space-y-2">
-            <input
-              type="text"
-              value={manualInput}
-              onChange={(e) => setManualInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleManualSend();
-              }}
-              placeholder="Enter a message or leave blank and tap Answer Now..."
-              className="w-full rounded-xl border border-white/15 bg-[#1b1529] px-3 py-2 text-xs text-zinc-100 placeholder-zinc-400 focus:border-[#c9f24a] focus:outline-none"
-            />
-
-            <div className="grid grid-cols-4 gap-2">
-              <button
-                type="button"
-                onClick={isRunning ? stopSession : startLiveSession}
-                className={`rounded-xl py-2.5 text-xs font-semibold transition sm:text-sm ${
-                  isRunning
-                    ? 'bg-red-600 text-white hover:bg-red-500'
-                    : 'bg-[#c9f24a] text-zinc-950 shadow-[0_0_20px_rgba(201,242,74,0.28)] hover:brightness-105'
-                }`}
-              >
-                {isRunning ? 'Stop' : 'Start Listening'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPaused((p) => !p)}
-                className={`rounded-xl border py-2.5 text-xs font-semibold transition sm:text-sm ${
-                  paused
-                    ? 'border-[#ffd23f] bg-[#ffd23f]/20 text-[#ffd23f]'
-                    : 'border-white/15 bg-[#1b1529] text-zinc-200 hover:border-white/30'
-                }`}
-              >
-                {paused ? 'Resume Auto' : 'My Turn'}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleManualSend}
-                className="rounded-xl bg-sky-500 py-2.5 text-xs font-semibold text-white hover:bg-sky-400 sm:text-sm"
-              >
-                Answer Now
-              </button>
-
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="rounded-xl border border-violet-400/40 bg-violet-500/20 py-2.5 text-xs font-semibold text-violet-200 hover:bg-violet-500/30 sm:text-sm"
-              >
-                Snap Code
-              </button>
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handlePhotoSnap}
-                className="hidden"
-              />
-            </div>
-          </div>
-        </footer>
-      </div>
+        onAnswer={question => triggerAnswer(question, { force: true })}
+        onRefine={(card, action) => triggerAnswer(card.question, {
+          force: true, refinement: { action, answer: card.answer },
+        })}
+        onSolve={coding => triggerAnswer(coding.question, { force: true, coding })}
+        onPreferences={next => persistWorkspace(prev => ({
+          ...prev,
+          sessions: prev.sessions.map(session => session.id === activeSession.id
+            ? { ...session, ...next } : session),
+        }))}
+      />
     );
   }
 
@@ -1337,6 +1037,8 @@ export default function RocketCopilotApp() {
           'radial-gradient(88% 52% at 50% 4%, #ffffff, transparent 76%), linear-gradient(180deg, #f3eef8, #e2daec)',
       }}
     >
+      {history && <SessionHistory owner={historyOwner} initial={history === 'list' ? undefined : history}
+        warning={historyError} onClose={() => { setHistory(null); setHistoryError(''); }} />}
       {/* Subtle Meniscus Radial Color Wash */}
       <motion.div
         aria-hidden="true"
@@ -1357,9 +1059,7 @@ export default function RocketCopilotApp() {
             <span className="text-base font-bold tracking-tight text-zinc-900">
               Rocket AI
             </span>
-            <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
-              Free Gemini
-            </span>
+            {account}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1389,6 +1089,7 @@ export default function RocketCopilotApp() {
               </div>
             )}
 
+            <UsagePanel personal={Boolean(workspace.byokKey.trim())} />
             <button
               type="button"
               onClick={() => setShowKeyInput((v) => !v)}
@@ -1407,6 +1108,11 @@ export default function RocketCopilotApp() {
           </div>
         </div>
 
+        {(warning || syncStatus === 'offline' || syncStatus === 'conflict') && (
+          <p role="alert" className="bg-amber-100 px-4 py-2 text-center text-xs text-amber-900">
+            {warning || 'Changes may be unsaved. Open your account to review sync before leaving.'}
+          </p>
+        )}
         {showKeyInput && (
           <div className="mx-auto flex max-w-5xl items-center gap-2 border-t border-zinc-200/70 px-4 py-2.5 sm:px-6">
             <label className="text-xs font-medium text-zinc-600">
@@ -1459,6 +1165,10 @@ export default function RocketCopilotApp() {
                     </p>
                   </div>
 
+                  <button type="button" onClick={() => setHistory('list')}
+                    className="rounded-xl border border-zinc-200 bg-white px-4 py-2 text-sm font-semibold">
+                    Session history
+                  </button>
                   {/* Mobile Session Type Pills */}
                   <div className="flex items-center gap-1 rounded-full border border-zinc-200/80 bg-white/80 p-1 sm:hidden">
                     {(
@@ -1581,7 +1291,7 @@ export default function RocketCopilotApp() {
                             onClick={() => launchSession(sess.id)}
                             className="shrink-0 rounded-xl bg-zinc-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-600"
                           >
-                            Launch →
+                            {sess.status === 'past' ? 'Practice again →' : 'Launch →'}
                           </button>
                         </div>
                       </div>
@@ -2128,6 +1838,11 @@ export default function RocketCopilotApp() {
               ) : (
                 <div className="space-y-4">
                   {/* Step 2: Preferences & Voice Recognition */}
+                  {formType === 'mock' ? (
+                    <p className="rounded-xl bg-violet-50 p-4 text-sm text-violet-900">
+                      An AI interviewer will ask one question at a time and coach you on relevance, clarity and depth. Type or dictate your answers.
+                    </p>
+                  ) : <>
                   <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4">
                     <div className="flex items-center justify-between gap-2">
                       <div>
@@ -2176,11 +1891,22 @@ export default function RocketCopilotApp() {
                       className="h-4 w-4 accent-emerald-600"
                     />
                   </div>
+                  </>}
+
+                  <label className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200 p-3.5">
+                    <span className="text-xs font-semibold text-zinc-900">Save transcript and AI answers
+                      <span className="mt-1 block text-[11px] font-normal text-zinc-500">
+                        This run only, in this browser. Enable with permission from everyone. Off saves only a summary when you leave the studio.
+                      </span>
+                    </span>
+                    <input type="checkbox" checked={saveText} onChange={e => setSaveText(e.target.checked)}
+                      className="h-4 w-4 shrink-0 accent-emerald-600" />
+                  </label>
 
                   <div>
                     <div>
                       <label className="mb-1 block text-xs font-semibold text-zinc-800">
-                        AI Model (Free Tier)
+                        AI Model
                       </label>
                       <select
                         value={formModel}
@@ -2192,19 +1918,19 @@ export default function RocketCopilotApp() {
                         className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-800"
                       >
                         <option value="gemini-3.5-flash-lite">
-                          gemini-3.5-flash-lite (Fast · 15 RPM)
+                          gemini-3.5-flash-lite
                         </option>
                         <option value="gemini-flash-lite-latest">
                           gemini-flash-lite-latest (Auto Latest Lite)
                         </option>
                         <option value="gemini-3.8-flash">
-                          gemini-3.8-flash (Smarter · 5 RPM)
+                          gemini-3.8-flash
                         </option>
                       </select>
                     </div>
 
                   </div>
-                  <AnswerPreferences value={formPreferences} onChange={setFormPreferences} />
+                  {formType !== 'mock' && <AnswerPreferences value={formPreferences} onChange={setFormPreferences} />}
                 </div>
               )}
 

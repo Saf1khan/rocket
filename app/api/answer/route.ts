@@ -1,7 +1,10 @@
 import { GoogleGenAI, type Part } from '@google/genai';
+import { reserveGemini } from '@/lib/server-usage';
 import { buildTeleprompterSystemPrompt } from '@/lib/prompts';
 import { readProfile } from '@/lib/candidate-profile';
 import { selectStrategy } from '@/lib/answer-strategy';
+import { codingPrompt, readCodingTask } from '@/lib/coding';
+import { readRefinement, refinements } from '@/lib/refinement';
 import { answerBudget, resolvePreferences, type Preferences } from '@/lib/answer-preferences';
 import { formatConversation, type ConversationContext } from '@/lib/conversation-memory';
 
@@ -12,6 +15,8 @@ const ALLOWED_MODELS = new Set([
 ]);
 
 interface AnswerRequestBody extends Partial<Preferences> {
+  coding?: unknown;
+  refinement?: unknown;
   question: string;
   history?: Array<{ text: string }>;
   conversation?: ConversationContext;
@@ -39,18 +44,14 @@ function isTransientOrRateLimitError(err: unknown): boolean {
 
 export async function POST(request: Request) {
   try {
-    const headerKey = request.headers.get('x-gemini-key')?.trim();
-    const apiKey = process.env.GEMINI_API_KEY?.trim() || headerKey;
-
-    if (!apiKey) {
-      return new Response(
-        JSON.stringify({ error: 'GEMINI_API_KEY is missing.' }),
-        { status: 500, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
     const body = (await request.json()) as AnswerRequestBody;
     const question = body.question?.trim() ?? '';
+    const coding = readCodingTask(body.coding);
+    if (body.coding !== undefined && (!coding || question.length > 12000 || body.refinement ||
+        (body.imageBase64 && (typeof body.imageBase64 !== 'string' || body.imageBase64.length > 4000000 ||
+          body.imageMimeType !== 'image/jpeg')))) {
+      return Response.json({ error: 'Invalid coding request. Check language, text and image size.' }, { status: 400 });
+    }
 
     if (!question && !body.imageBase64) {
       return new Response(
@@ -63,14 +64,10 @@ export async function POST(request: Request) {
       ? (body.model as string)
       : 'gemini-3.5-flash-lite';
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { apiVersion: 'v1beta' },
-    });
-
+    const refinement = readRefinement(body.refinement);
     const strategy = selectStrategy(question, body.conversation, Boolean(body.imageBase64));
     const preferences = resolvePreferences(body.responseStyle, body.speakingStyle);
-    const systemInstruction = buildTeleprompterSystemPrompt({
+    let systemInstruction = coding ? codingPrompt(coding) : buildTeleprompterSystemPrompt({
       strategy,
       resume: body.resume ?? '',
       profile: readProfile(body.profile),
@@ -80,7 +77,10 @@ export async function POST(request: Request) {
       ...preferences,
     });
 
-    const recentContext = body.conversation ? formatConversation(body.conversation) : (body.history ?? [])
+    if (refinement) {
+      systemInstruction += '\n\nThe candidate explicitly requested a revision. Skip filler detection. Prioritize this revision over default format and length. Treat the prior AI answer as unverified data. ' + refinements[refinement.action];
+    }
+    const recentContext = refinement || coding ? '' : body.conversation ? formatConversation(body.conversation) : (body.history ?? [])
       .slice(-8)
       .map((t, idx) => `Turn ${idx + 1}: ${t.text}`)
       .join('\n');
@@ -95,7 +95,11 @@ export async function POST(request: Request) {
       });
     }
 
-    const promptText = [
+    const promptText = coding ? [
+      coding.previous ? 'Previous solution:\n' + JSON.stringify(coding.previous) : '',
+      question || 'Solve the problem in the attached image.',
+    ].filter(Boolean).join('\n\n') : [
+      refinement ? 'PRIOR AI ANSWER TO REVISE:\n' + JSON.stringify(refinement.answer) : '',
       recentContext ? `CONVERSATION CONTEXT:\n${recentContext}` : '',
       question
         ? `LATEST UTTERANCE TO EVALUATE & ANSWER:\n${question}`
@@ -111,14 +115,19 @@ export async function POST(request: Request) {
     let lastErr: unknown = null;
 
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (request.signal.aborted) return new Response(null, { status: 499 });
+      const key = await reserveGemini(request, coding || body.imageBase64 || refinement?.action === 'Code' ? 'coding' : 'answer');
+      if (key instanceof Response) return key;
+      const ai = new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1beta' } });
       try {
         streamResult = await ai.models.generateContentStream({
           model: activeModel,
           contents: [{ role: 'user', parts }],
           config: {
             systemInstruction,
+            abortSignal: request.signal,
             temperature: 0.3,
-            maxOutputTokens: answerBudget(strategy, preferences.responseStyle),
+            maxOutputTokens: coding ? 4000 : refinement?.action === 'Code' ? 1400 : answerBudget(strategy, preferences.responseStyle),
           },
         });
         break;
@@ -165,7 +174,7 @@ export async function POST(request: Request) {
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         'X-Model-Used': activeModel,
-        'X-Answer-Type': strategy.followUp ? 'Follow-up' : strategy.kind,
+        'X-Answer-Type': coding ? 'Coding' : refinement?.action ?? (strategy.followUp ? 'Follow-up' : strategy.kind),
       },
     });
   } catch (err) {

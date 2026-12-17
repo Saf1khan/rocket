@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { GeminiLiveTranscriber } from '@/lib/live-transcribe';
+import { InterviewerChannel } from '@/lib/interviewer-channel';
+import { INITIAL_TRANSCRIPT_STATE, QuestionDetector } from '@/lib/question-gate';
 
 const sockets: Socket[] = [];
 class Socket {
@@ -56,6 +58,52 @@ it.each([1000, 1011])('recovers from close %i and replays only fresh audio once'
     JSON.parse(raw).realtimeInput.audio.data)).toEqual(['AQ==', 'Ag==']);
   await sockets[0].onmessage({ data: '{"serverContent":{"turnComplete":true}}' });
   expect(onTranscript).not.toHaveBeenCalled();
+});
+
+it('accepts the second question after reading aloud with a missing end marker and late completion', async () => {
+  const channel = new InterviewerChannel();
+  const detector = new QuestionDetector();
+  const questions: string[] = [];
+  const answer = 'I handled payments using a queue.';
+  let history = INITIAL_TRANSCRIPT_STATE;
+  let votes: ('ME' | 'INTERVIEWER')[] = [];
+  live = new GeminiLiveTranscriber([], {
+    onStatusChange,
+    onTranscript(event) {
+      const result = channel.update(history, event, { enrolled: true, votes, answers: [answer], paused: false });
+      history = result.visible;
+      if (result.turn?.speaker === 'INTERVIEWER') questions.push(detector.detect(result.turn.text, true).question);
+      if (event.turnComplete) votes = [];
+    },
+  });
+  await live.start();
+  await sockets[0].ready();
+  const message = (serverContent: object) => sockets[0].onmessage({ data: JSON.stringify({ serverContent }) });
+  votes = ['INTERVIEWER', 'INTERVIEWER', 'INTERVIEWER'];
+  await message({ inputTranscription: { text: 'How did you handle payments?', finished: true } });
+  expect(questions).toHaveLength(1);
+  votes = ['ME', 'ME', 'ME'];
+  await message({ interimInputTranscription: { text: answer } });
+  await vi.advanceTimersByTimeAsync(500);
+  live.sendPcmChunk(frame(1));
+  await vi.advanceTimersByTimeAsync(500);
+  expect(votes).toHaveLength(3);
+  await vi.advanceTimersByTimeAsync(150);
+  expect(votes).toHaveLength(0);
+  votes = ['INTERVIEWER', 'INTERVIEWER', 'INTERVIEWER'];
+  await message({ turnComplete: true });
+  await message({ inputTranscription: { text: 'Why a queue?' }, turnComplete: true });
+  expect(questions).toEqual(['How did you handle payments?', 'Why a queue?']);
+  expect(history.committedTurns.map(t => t.text)).toEqual(questions);
+});
+
+it('cancels the quiet fallback on stop', async () => {
+  await live.start();
+  await sockets[0].ready();
+  await sockets[0].onmessage({ data: '{"serverContent":{"inputTranscription":{"text":"Why?"}}}' });
+  live.stop();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(onTranscript).toHaveBeenCalledOnce();
 });
 
 it('times out stalled setup and cancels pending retries on stop', async () => {

@@ -37,6 +37,16 @@ it('holds an uncertain voice, then hides the candidate even if the last few vote
   expect(end.reading).toBe(false);
 });
 
+it('recovers a growing follow-up after the first votes were from the candidate', () => {
+  const channel = new InterviewerChannel();
+  const partial = channel.update(history, { interimText: 'Why did' },
+    { ...mic, enrolled: true, votes: ['ME', 'ME', 'INTERVIEWER'] });
+  expect(partial.visible).toEqual(history);
+  const next = channel.update(partial.visible, { cumulativeTurnText: 'Why did you choose Redis?' },
+    { ...mic, enrolled: true, votes: Array(5).fill('INTERVIEWER') });
+  expect(liveDraft(next.visible)).toBe('Why did you choose Redis?');
+});
+
 it('does not treat missing voice evidence as an interviewer when enrolled', () => {
   const end = new InterviewerChannel().update(history, { interimText: 'Explain this?', turnComplete: true },
     { ...mic, enrolled: true });

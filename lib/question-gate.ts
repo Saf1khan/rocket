@@ -155,6 +155,8 @@ export function shouldTriggerAnswer(
 
   const wordCount = normalized.split(' ').filter(Boolean).length;
   if (FOLLOW_UP.test(trimmed)) return true;
+  if (/^(?:why|how|elaborate|introduce yourself|any drawbacks|another approach|time complexity|space complexity|trade-?offs)[.?!]?$/i.test(trimmed)) return true;
+  if (/^(?:debug|reverse|sort|architect|outline)\s+\S/i.test(trimmed) && !INCOMPLETE.test(trimmed)) return true;
   if (INCOMPLETE.test(trimmed) || REPHRASE.test(trimmed)) return false;
   if (trimmed.endsWith('?')) return wordCount >= 2;
   return wordCount >= 2 && trimmed.split(/[,;:.!]\s+/).some(part => REQUEST.test(part));

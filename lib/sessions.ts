@@ -1,11 +1,15 @@
+import type { CandidateProfile } from './candidate-profile';
+import type { ResponseStyle, SpeakingStyle } from './answer-preferences';
+export type { ResponseStyle } from './answer-preferences';
+
 export type SessionType = 'interview' | 'regular' | 'mock';
-export type ResponseStyle = 'concise' | 'detailed';
 
 export interface SavedResume {
   id: string;
   name: string;
   content: string;
   extraTerms: string;
+  profile?: CandidateProfile;
   updatedAt: number;
 }
 
@@ -26,6 +30,7 @@ export interface InterviewSession {
   documentId: string;
   model: 'gemini-3.5-flash-lite' | 'gemini-flash-lite-latest' | 'gemini-3.8-flash';
   responseStyle: ResponseStyle;
+  speakingStyle?: SpeakingStyle;
   autoAnswer: boolean;
   createdAt: number;
   status: 'active' | 'past';

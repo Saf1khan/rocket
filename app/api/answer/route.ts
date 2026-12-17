@@ -1,5 +1,9 @@
 import { GoogleGenAI, type Part } from '@google/genai';
 import { buildTeleprompterSystemPrompt } from '@/lib/prompts';
+import { readProfile } from '@/lib/candidate-profile';
+import { selectStrategy } from '@/lib/answer-strategy';
+import { answerBudget, resolvePreferences, type Preferences } from '@/lib/answer-preferences';
+import { formatConversation, type ConversationContext } from '@/lib/conversation-memory';
 
 const ALLOWED_MODELS = new Set([
   'gemini-3.5-flash-lite',
@@ -7,14 +11,15 @@ const ALLOWED_MODELS = new Set([
   'gemini-3.8-flash',
 ]);
 
-interface AnswerRequestBody {
+interface AnswerRequestBody extends Partial<Preferences> {
   question: string;
   history?: Array<{ text: string }>;
+  conversation?: ConversationContext;
   resume?: string;
+  profile?: unknown;
   jobDescription?: string;
   documents?: string;
   sessionType?: 'interview' | 'regular' | 'mock';
-  responseStyle?: 'concise' | 'detailed';
   model?: string;
   imageBase64?: string;
   imageMimeType?: string;
@@ -63,15 +68,19 @@ export async function POST(request: Request) {
       httpOptions: { apiVersion: 'v1beta' },
     });
 
+    const strategy = selectStrategy(question, body.conversation, Boolean(body.imageBase64));
+    const preferences = resolvePreferences(body.responseStyle, body.speakingStyle);
     const systemInstruction = buildTeleprompterSystemPrompt({
+      strategy,
       resume: body.resume ?? '',
+      profile: readProfile(body.profile),
       jobDescription: body.jobDescription ?? '',
       documents: body.documents,
       sessionType: body.sessionType,
-      responseStyle: body.responseStyle,
+      ...preferences,
     });
 
-    const recentContext = (body.history ?? [])
+    const recentContext = body.conversation ? formatConversation(body.conversation) : (body.history ?? [])
       .slice(-8)
       .map((t, idx) => `Turn ${idx + 1}: ${t.text}`)
       .join('\n');
@@ -87,7 +96,7 @@ export async function POST(request: Request) {
     }
 
     const promptText = [
-      recentContext ? `RECENT TRANSCRIPT CONTEXT:\n${recentContext}` : '',
+      recentContext ? `CONVERSATION CONTEXT:\n${recentContext}` : '',
       question
         ? `LATEST UTTERANCE TO EVALUATE & ANSWER:\n${question}`
         : 'Analyze the attached coding/interview screen image and give the optimal spoken approach + concise solution.',
@@ -109,7 +118,7 @@ export async function POST(request: Request) {
           config: {
             systemInstruction,
             temperature: 0.3,
-            maxOutputTokens: body.responseStyle === 'detailed' ? 700 : 450,
+            maxOutputTokens: answerBudget(strategy, preferences.responseStyle),
           },
         });
         break;
@@ -156,6 +165,7 @@ export async function POST(request: Request) {
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         'X-Model-Used': activeModel,
+        'X-Answer-Type': strategy.followUp ? 'Follow-up' : strategy.kind,
       },
     });
   } catch (err) {

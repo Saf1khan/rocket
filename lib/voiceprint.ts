@@ -82,10 +82,11 @@ function normalizeVector(vec: number[]): number[] {
 
 export function extractVoiceFeatures(
   pcm: Int16Array,
-  sampleRate = 16000
+  sampleRate = 16000,
+  minimumRms = 0.015
 ): { spectralVector: number[]; pitchHz: number | null } | null {
   const rms = computeRms(pcm);
-  if (rms < 0.015) return null;
+  if (rms < minimumRms) return null;
 
   const len = Math.min(pcm.length, 1024);
   const windowed = new Float32Array(len);
@@ -143,7 +144,8 @@ export function classifySpeakerChunk(
   threshold = 0.72,
   sampleRate = 16000
 ): VoiceClassification {
-  const feat = extractVoiceFeatures(pcm, sampleRate);
+  // Live audio already passed the room noise gate. Keep enrollment stricter.
+  const feat = extractVoiceFeatures(pcm, sampleRate, 0.0029);
   if (!feat) {
     return { isSpeech: false, speaker: 'UNKNOWN', confidence: 0, pitchHz: null };
   }

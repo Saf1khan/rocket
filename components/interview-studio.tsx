@@ -9,7 +9,24 @@ import { Readiness } from './readiness';
 import { resolvePreferences, type Preferences } from '@/lib/answer-preferences';
 import { refinements, type RefinementAction } from '@/lib/refinement';
 import type { InterviewSession } from '@/lib/sessions';
-import type { TranscriptState } from '@/lib/question-gate';
+import { liveDraft, type TranscriptState } from '@/lib/question-gate';
+
+function LiveCaption({ text }: { text: string }) {
+  const line = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    const element = line.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [text]);
+
+  return (
+    <div className="shrink-0 border-b border-white/10 bg-black/15 px-4 py-2 sm:px-5">
+      <h2 className="mb-1 text-xs font-semibold text-[#cef574]">Live transcript</h2>
+      <p ref={line} className="max-h-[min(15dvh,4.5rem)] overflow-y-auto overscroll-contain text-base leading-6 text-zinc-100 [overflow-wrap:anywhere]">
+        {text || 'Waiting for speech…'}
+      </p>
+    </div>
+  );
+}
 
 const CodeBlock = dynamic(() => import('./code-block'));
 
@@ -155,6 +172,7 @@ const icon = button + ' w-10 shrink-0 px-0 aria-pressed:border-[#cef574]/40 aria
 
 export function InterviewStudio(p: StudioProps) {
   const [manual, setManual] = useState('');
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [focus, setFocus] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [fontSize, setFontSize] = useState(21);
@@ -169,10 +187,12 @@ export function InterviewStudio(p: StudioProps) {
   const root = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const running = ['connecting', 'listening', 'reconnecting'].includes(p.status);
+  const compact = running && !toolsOpen;
   const cards = p.streaming ? [p.streaming, ...p.cards] : p.cards;
   const index = Math.max(0, cards.findIndex(card => card.id === selected));
   const card = cards[index];
-  const draft = p.transcript.activeTurnText || p.transcript.interimText;
+  const draft = liveDraft(p.transcript);
+  const caption = draft || p.transcript.committedTurns.at(-1)?.text || '';
   const question = manual.trim() || p.lastQuestion;
   const preferences = resolvePreferences(p.session.responseStyle, p.session.speakingStyle);
 
@@ -196,6 +216,8 @@ export function InterviewStudio(p: StudioProps) {
     if (!question) return;
     setSelected(null);
     setManual('');
+    setToolsOpen(false);
+    input.current?.blur();
     p.onAnswer(question);
   }
 
@@ -210,7 +232,10 @@ export function InterviewStudio(p: StudioProps) {
           event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement ||
           event.target instanceof HTMLSelectElement) return;
       switch (event.key.toLowerCase()) {
-        case '/': input.current?.focus(); break;
+        case '/':
+          setToolsOpen(true);
+          requestAnimationFrame(() => input.current?.focus());
+          break;
         case 'f': setFocus(v => !v); break;
         case 'escape': setFocus(false); break;
         case 'm': if (running) p.onPause(); break;
@@ -248,13 +273,13 @@ export function InterviewStudio(p: StudioProps) {
 
   return (
     <div ref={root} className="flex h-dvh flex-col overflow-hidden bg-[#100e18] font-sans text-zinc-100 [color-scheme:dark] [&_button:enabled]:cursor-pointer">
-      <header className="flex items-center gap-2 border-b border-white/10 px-3 py-3 sm:gap-4 sm:px-6">
+      <header className="flex shrink-0 items-center gap-2 border-b border-white/10 px-2 py-1.5 sm:gap-4 sm:px-6 sm:py-3">
         <button className={button + ' shrink-0'} aria-label="Return to sessions" title="End session and review" onClick={p.onExit}>
           <Icon name="back" /><span className="hidden sm:inline">End &amp; review</span>
         </button>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-sm font-semibold">{p.session.company || 'Interview'} <span className="font-normal text-zinc-400">{p.session.role}</span></h1>
-          <div className="flex items-center gap-2 text-xs text-zinc-400">
+          <div className="flex items-center gap-1.5 whitespace-nowrap text-xs text-zinc-400">
             <span className={`size-2 rounded-full ${p.status === 'listening' ? 'bg-[#cef574]' : running ? 'bg-amber-300' : 'bg-zinc-500'}`} />
             <span role="status" className="capitalize">{p.status === 'idle' ? 'Ready' : p.status}</span>
             <SessionTime running={running} />
@@ -263,8 +288,8 @@ export function InterviewStudio(p: StudioProps) {
         </div>
         <span className="hidden text-xs text-zinc-400 sm:block">{p.paused ? 'Auto paused' : p.session.autoAnswer ? 'Auto-answer on' : 'Manual mode'}</span>
         <div className="flex gap-1.5">
-          <button className={icon} title="Focus mode (F)" aria-label="Focus mode" aria-pressed={focus} onClick={() => setFocus(!focus)}><Icon name="focus" /></button>
-          <button className={icon} title="Fullscreen" aria-label="Fullscreen" aria-pressed={fullscreen} onClick={toggleFullscreen}><Icon name="expand" /></button>
+          <button className={icon + ' max-sm:hidden'} title="Focus mode (F)" aria-label="Focus mode" aria-pressed={focus} onClick={() => setFocus(!focus)}><Icon name="focus" /></button>
+          <button className={icon + ' max-sm:hidden'} title="Fullscreen" aria-label="Fullscreen" aria-pressed={fullscreen} onClick={toggleFullscreen}><Icon name="expand" /></button>
           <button className={icon} title="Studio settings" aria-label="Studio settings" onClick={() => open('settings')}><Icon name="controls" /></button>
         </div>
       </header>
@@ -273,10 +298,12 @@ export function InterviewStudio(p: StudioProps) {
       </div>}
       <main className="mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 gap-4 p-2 sm:p-5">
         <section aria-label="AI answers" className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#1b1826]">
-          <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2 sm:px-5">
-            <span className="mr-auto flex items-center gap-2 text-xs font-semibold text-[#cef574]">
-              <Icon name="wave" />{card?.language || card?.answerType || 'AI answers'}
+          {(running || caption) && <LiveCaption text={caption} />}
+          <div className="flex shrink-0 items-center gap-2 border-b border-white/10 px-3 py-1 sm:px-5 sm:py-2">
+            <span className="mr-auto flex min-w-0 items-center gap-2 text-xs font-semibold text-[#cef574]">
+              <Icon name="wave" /><span className="truncate">{card?.language || card?.answerType || 'AI answers'}</span>
             </span>
+            {running && <button className={button + ' sm:hidden'} aria-expanded={toolsOpen} onClick={() => setToolsOpen(!toolsOpen)}>Tools</button>}
             {index > 0 && <button onClick={() => setSelected(null)} className="text-xs text-[#cef574]">Latest</button>}
             <button className={icon} disabled={index >= cards.length - 1} aria-label="Older answer" title="Older answer (←)" onClick={() => setSelected(cards[index + 1].id)}><Icon name="left" /></button>
             <span className="text-xs tabular-nums text-zinc-400">{cards.length - index} / {cards.length}</span>
@@ -284,8 +311,8 @@ export function InterviewStudio(p: StudioProps) {
           </div>
           <div key={card?.id || 'empty'} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             {card ? (
-              <article className="mx-auto max-w-[920px] space-y-5 px-5 py-5 sm:p-9">
-                <h2 className="border-l-2 border-violet-400 pl-4 text-sm leading-relaxed break-words text-violet-200 sm:text-base">{card.question}</h2>
+              <article className="mx-auto max-w-[920px] space-y-3 px-4 py-3 [overflow-wrap:anywhere] sm:space-y-5 sm:p-9">
+                <h2 className={'border-l-2 border-violet-400 pl-4 text-sm leading-relaxed break-words text-violet-200 sm:text-base' + (caption === card.question ? ' max-sm:sr-only' : '')}>{card.question}</h2>
                 <div style={{ fontSize }}>
                   {!card.answer ? <span role="status" className="text-zinc-400">Preparing answer…</span>
                     : card.language ? splitSolution(card.answer).map((part, i) => (
@@ -329,7 +356,11 @@ export function InterviewStudio(p: StudioProps) {
               </div>
             )}
           </div>
-          <div className="flex items-center gap-2 border-t border-white/10 px-3 py-2 text-xs text-zinc-400">
+          {compact && <div role="status" className="flex shrink-0 items-center gap-2 border-t border-white/10 px-3 py-1 text-xs text-zinc-400 sm:hidden">
+            <span className="truncate">{p.paused ? 'Auto-answer paused' : p.meta}</span>
+            <button className="ml-auto min-h-8 shrink-0 text-violet-200" onClick={() => open('transcript')}>Transcript</button>
+          </div>}
+          <div className={'flex shrink-0 items-center gap-2 border-t border-white/10 px-3 py-2 text-xs text-zinc-400' + (compact ? ' max-sm:hidden' : '')}>
             <button className={icon} aria-label="Decrease text size" disabled={fontSize <= 16} onClick={() => setFontSize(fontSize - 1)}>A−</button>
             <span className="tabular-nums">{fontSize}px</span>
             <button className={icon} aria-label="Increase text size" disabled={fontSize >= 36} onClick={() => setFontSize(fontSize + 1)}>A+</button>
@@ -342,15 +373,20 @@ export function InterviewStudio(p: StudioProps) {
           {transcript}
         </aside>}
       </main>
-      <footer className="border-t border-white/10 bg-[#15121f] p-3 pb-[max(.75rem,env(safe-area-inset-bottom))] sm:px-6">
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-2 lg:flex-row">
+      <footer className="shrink-0 border-t border-white/10 bg-[#15121f] p-2 pb-[max(.5rem,env(safe-area-inset-bottom))] sm:p-3 sm:px-6">
+        {compact && <div className="grid grid-cols-[1.5fr_1fr_1fr] gap-2 text-sm font-semibold sm:hidden">
+          <button className="min-h-12 rounded-xl bg-[#cef574] text-zinc-950 disabled:opacity-40" disabled={!question} onClick={send}>{manual.trim() ? 'Send draft' : 'Answer now'}</button>
+          <button className="rounded-xl bg-white/10 aria-pressed:text-amber-200" aria-pressed={p.paused} onClick={p.onPause}>{p.paused ? 'Resume' : 'Pause'}</button>
+          <button className="rounded-xl bg-rose-400/15 text-rose-200" onClick={p.onStop}>Stop</button>
+        </div>}
+        <div className={'mx-auto flex max-w-[1440px] flex-col gap-2 lg:flex-row' + (compact ? ' max-sm:hidden' : '')}>
           <form className="flex min-w-0 flex-1 items-center rounded-xl border border-white/15 bg-black/20 p-1 focus-within:border-violet-400"
             onSubmit={e => { e.preventDefault(); send(); }}>
             <input ref={input} className="min-w-0 flex-1 bg-transparent px-3 text-base outline-none placeholder:text-zinc-500 sm:text-sm" value={manual}
               aria-label="Manual question" placeholder="Type a question…" onChange={e => setManual(e.target.value)} />
             <button className={button} disabled={!question}><Icon name="send" />Answer now</button>
           </form>
-          <div className="flex gap-2">
+          <div className="flex gap-2 max-sm:[&_button]:px-2">
             <button className={`min-h-11 flex-1 whitespace-nowrap rounded-xl px-3 text-xs font-semibold sm:px-6 sm:text-sm ${running ? 'bg-rose-400/15 text-rose-200' : 'bg-[#cef574] text-zinc-950 hover:brightness-105'}`}
               onClick={running ? p.onStop : p.onListen}>{running ? 'Stop listening' : 'Start listening'}</button>
             <button className={button + ' flex-1 whitespace-nowrap aria-pressed:text-amber-200'} disabled={!running} aria-pressed={p.paused} onClick={p.onPause}>{p.paused ? 'Resume' : 'My turn'}</button>
@@ -379,6 +415,7 @@ export function InterviewStudio(p: StudioProps) {
             dialog.current?.close();
             p.onListen();
           }} /> : panel === 'transcript' ? transcript : <div className="space-y-5 text-sm">
+          <button className={button + ' sm:hidden'} onClick={() => { dialog.current?.close(); toggleFullscreen(); }}>{fullscreen ? 'Exit fullscreen' : 'Fullscreen'}</button>
           <AnswerPreferences live value={preferences} onChange={p.onPreferences} />
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={p.saveText} onChange={e => p.onRetention(e.target.checked)} className="accent-[#cef574]" />

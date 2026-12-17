@@ -100,6 +100,35 @@ it('rotates on schedule and aborts the replacement token request on stop', async
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('keeps browser partials following a final phrase and preserves unchanged words', async () => {
+  let emit!: (event: object) => void;
+  class SpeechRecognition {
+    onresult!: typeof emit;
+    start() { emit = this.onresult; }
+    stop() {}
+  }
+  vi.stubGlobal('window', { SpeechRecognition });
+  live = new GeminiLiveTranscriber([], { onStatusChange, onTranscript });
+  await live.start();
+  for (const delay of [800, 1600, 3200, 6000, 6000]) {
+    const socket = sockets.at(-1)!;
+    await socket.ready();
+    socket.onclose({ code: 1011, reason: '' });
+    await vi.advanceTimersByTimeAsync(delay);
+  }
+  const results = [
+    { isFinal: true, 0: { transcript: 'First question?' } },
+    { isFinal: false, 0: { transcript: 'What about' } },
+  ];
+  emit({ resultIndex: 0, results });
+  emit({ resultIndex: 2, results: [...results, { isFinal: false, 0: { transcript: 'Redis?' } }] });
+  expect(onTranscript.mock.calls).toEqual([
+    [{ cumulativeTurnText: 'First question?', turnComplete: true }],
+    [{ interimText: 'What about' }],
+    [{ interimText: 'What about Redis?' }],
+  ]);
+});
+
 it('bounds repeated short sessions and never uses the mic for tab fallback', async () => {
   const speech = vi.fn();
   vi.stubGlobal('window', { SpeechRecognition: speech });

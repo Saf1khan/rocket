@@ -156,15 +156,12 @@ export async function POST(request: Request) {
         try {
           for await (const chunk of streamResult) {
             if (request.signal.aborted) break;
-            if (chunk.text) {
-              controller.enqueue(encoder.encode(chunk.text));
-            }
+            const text = chunk.text;
+            if (text) controller.enqueue(encoder.encode(text));
           }
           controller.close();
         } catch (err) {
-          if (!request.signal.aborted) {
-            controller.error(err);
-          }
+          controller.error(err);
         }
       },
     });
@@ -173,6 +170,7 @@ export async function POST(request: Request) {
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
         'X-Model-Used': activeModel,
         'X-Answer-Type': coding ? 'Coding' : refinement?.action ?? (strategy.followUp ? 'Follow-up' : strategy.kind),
       },

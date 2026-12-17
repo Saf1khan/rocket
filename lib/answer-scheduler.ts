@@ -14,7 +14,8 @@ export class AnswerScheduler {
   turn = 0;
 
   submit(question: string, run: Job['run'], manual = false) {
-    const key = normalizeText(question).replace(/[.!?]+$/, '');
+    // SMART often adds commas and terminal punctuation to an already answered draft.
+    const key = normalizeText(question).replace(/,(?=\s)|[.!?]+$/g, '');
     const time = Date.now();
     const turn = this.turn;
     if (manual) {

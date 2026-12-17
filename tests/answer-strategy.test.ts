@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { selectStrategy, strategyInstruction } from '@/lib/answer-strategy';
 import { shouldTriggerAnswer } from '@/lib/question-gate';
 import { POST } from '@/app/api/answer/route';
+import { answerMaterials, buildTeleprompterSystemPrompt } from '@/lib/prompts';
 import { readRefinement, refinements, type RefinementAction } from '@/lib/refinement';
 
 const generate = vi.hoisted(() => vi.fn());
@@ -61,6 +62,41 @@ it('uses a single generation request with the chosen guidance and returns the la
   expect(generate.mock.calls[0][0].config.systemInstruction).toContain('plain English');
   expect(generate.mock.calls[0][0].config.systemInstruction).toContain('20–40 words');
   expect(generate.mock.calls[0][0].config.maxOutputTokens).toBe(250);
+});
+
+it('delivers first words before generation finishes', async () => {
+  let finish!: () => void;
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  async function* chunks() {
+    yield {};
+    yield { text: 'I used' };
+    await wait;
+    yield { text: ' Redis.' };
+  }
+  generate.mockResolvedValueOnce(chunks());
+  const response = await POST(new Request('http://localhost/api/answer', {
+    method: 'POST', headers: { 'x-gemini-key': 'test' },
+    body: JSON.stringify({ question: 'Which database?' }),
+  }));
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  expect(decoder.decode((await reader.read()).value)).toBe('I used');
+  finish();
+  expect(decoder.decode((await reader.read()).value)).toBe(' Redis.');
+  expect((await reader.read()).done).toBe(true);
+});
+
+it('sends only the material used by the server without changing the prompt', () => {
+  const full = {
+    resume: '  ' + 'r'.repeat(20000),
+    jobDescription: 'j'.repeat(10000),
+    documents: 'd'.repeat(100000),
+  };
+  const compact = answerMaterials(full);
+  expect(compact.resume).toHaveLength(6000);
+  expect(compact.jobDescription).toHaveLength(4000);
+  expect(compact.documents).toHaveLength(3000);
+  expect(buildTeleprompterSystemPrompt(compact)).toBe(buildTeleprompterSystemPrompt(full));
 });
 
 it.each(Object.keys(refinements) as RefinementAction[])('applies %s to the selected answer only', async action => {

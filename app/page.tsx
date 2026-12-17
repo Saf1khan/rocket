@@ -20,12 +20,13 @@ import { AnswerPreferences } from '@/components/answer-preferences';
 import { resolvePreferences, type Preferences } from '@/lib/answer-preferences';
 import { InterviewStudio, type QaCard } from '@/components/interview-studio';
 import type { Refinement } from '@/lib/refinement';
-import { extractCustomVocabulary } from '@/lib/prompts';
+import { answerMaterials, extractCustomVocabulary } from '@/lib/prompts';
 import {
   INITIAL_TRANSCRIPT_STATE,
   applySmartTranscriptEvent,
+  liveDraft,
   QuestionDetector,
-  getTriggerDelayMs,
+  schedulePreview,
   isSelfEchoOfAnswer,
   type TranscriptState,
   type LiveTranscriptEvent,
@@ -283,7 +284,8 @@ function WorkspaceApp({ user }: { user: User | null }) {
   const [scheduler] = useState(() => new AnswerScheduler());
   const [memory] = useState(() => new ConversationMemory());
   const [detector] = useState(() => new QuestionDetector());
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelPreview = useRef<(() => void) | null>(null);
+  const lastSpeech = useRef(-Infinity);
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -304,7 +306,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
       const coding = opts?.coding;
       if (!cleanQ && !coding?.imageBase64) return;
       if (!opts?.force && pausedRef.current) return;
-      const exchange = coding ? undefined : memory.capture(cleanQ);
+      const exchange = coding || opts?.refinement ? undefined : memory.capture(cleanQ);
       const requestedAt = performance.now();
       const elapsed = () => ((performance.now() - requestedAt) / 1000).toFixed(1);
       return scheduler.submit(cleanQ, async (signal) => {
@@ -343,10 +345,12 @@ function WorkspaceApp({ user }: { user: User | null }) {
               question: cleanQ,
               refinement: opts?.refinement,
               conversation: exchange?.context(),
-              resume: resume?.profile ? '' : resume?.content || '',
-              profile: resume?.profile,
-              documents: doc?.content || '',
-              jobDescription: sess?.jobDescription || '',
+              ...answerMaterials({
+                resume: resume?.content || '',
+                profile: resume?.profile,
+                documents: doc?.content,
+                jobDescription: sess?.jobDescription || '',
+              }),
               sessionType: sess?.sessionType || 'interview',
               ...resolvePreferences(sess?.responseStyle, sess?.speakingStyle),
               model: sess?.model || 'gemini-3.5-flash-lite',
@@ -440,36 +444,36 @@ function WorkspaceApp({ user }: { user: User | null }) {
     triggerAnswer(question);
   }, [captureTabAudio, detector, scheduler, triggerAnswer]);
 
+  const liveText = liveDraft(transcript);
   useEffect(() => {
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    cancelPreview.current?.();
     const sess = activeSessionRef.current;
     if (!sess?.autoAnswer || paused || status !== 'listening') return;
 
-    const liveText = transcript.activeTurnText || transcript.interimText || '';
     if (!liveText) return;
     const turn = scheduler.turn;
 
-    const delayMs = getTriggerDelayMs(liveText);
+    const preview = detector.detect(liveText, false);
+    if (!preview.question && !preview.interrupt) return;
 
-    debounceTimerRef.current = setTimeout(() => {
+    cancelPreview.current = schedulePreview(preview.question || liveText, () => lastSpeech.current, () => {
       const latest = transcriptRef.current;
-      if (scheduler.turn !== turn || (latest.activeTurnText || latest.interimText) !== liveText) return;
+      if (scheduler.turn !== turn || liveDraft(latest) !== liveText) return;
       const turnSpeaker = getCurrentTurnSpeaker();
       if (turnSpeaker === 'ME' && workspaceRef.current.voiceProfile && !captureTabAudio) {
         setAnswerMeta('Your voice detected — skipped');
         return;
       }
       considerQuestion(liveText, false);
-    }, delayMs);
+    });
 
-    return () => {
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    };
-  }, [scheduler, transcript.activeTurnText, transcript.interimText, paused, status, captureTabAudio, getCurrentTurnSpeaker, considerQuestion]);
+    return cancelPreview.current;
+  }, [detector, scheduler, liveText, paused, status, captureTabAudio, getCurrentTurnSpeaker, considerQuestion]);
 
   const stopSession = useCallback(() => {
     recorder.current?.listening(false);
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    cancelPreview.current?.();
+    lastSpeech.current = -Infinity;
     scheduler.stop();
     detector.reset();
     setStreamingCard(null);
@@ -584,7 +588,8 @@ function WorkspaceApp({ user }: { user: User | null }) {
             if (nextStatus === 'listening') {
               setStatusNote(detail || '');
             } else if (nextStatus === 'reconnecting') {
-              if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+              cancelPreview.current?.();
+              lastSpeech.current = -Infinity;
               transcriptRef.current = { ...transcriptRef.current, activeTurnText: '', interimText: '' };
               setTranscript(transcriptRef.current);
               speakerVotesRef.current = [];
@@ -604,6 +609,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
             setTranscript(next);
 
             if (evt.turnComplete) {
+              cancelPreview.current?.();
               const turn = next.committedTurns !== before.committedTurns
                 ? next.committedTurns.at(-1) : undefined;
               if (turn) {
@@ -633,9 +639,11 @@ function WorkspaceApp({ user }: { user: User | null }) {
       transcriberRef.current = transcriber;
 
       connectChannel(audioCtx, tabStream ?? micStream, tabStream ? setTabLevel : setMicLevel, pcm => {
+        if (current()) transcriber.sendPcmChunk(pcm);
+      }, (time, pcm) => {
         if (!current()) return;
-        transcriber.sendPcmChunk(pcm);
-        if (tabStream || dictate) return;
+        lastSpeech.current = time;
+        if (tabStream || dictate || !workspaceRef.current.voiceProfile) return;
         const pcmInt16 = new Int16Array(pcm);
         const cls = classifySpeakerChunk(
           pcmInt16,
@@ -966,7 +974,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
       }} />;
   }
   if (activeSession) {
-    const lastQuestion = transcript.activeTurnText || transcript.interimText ||
+    const lastQuestion = liveText ||
       transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text || '';
     return (
       <InterviewStudio

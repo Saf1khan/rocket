@@ -88,7 +88,7 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
 
 const SESSION_REFRESH_MS = 8 * 60 * 1000 + 45 * 1000;
 const MAX_TRANSIENT_RETRIES = 4;
-const TRANSIENT_CLOSE_CODES = new Set([1001, 1006, 1011, 1012, 1013]);
+const TRANSIENT_CLOSE_CODES = new Set([1000, 1001, 1006, 1011, 1012, 1013]);
 const LIVE_TRANSCRIBE_MODELS = [
   'models/gemini-transcribe-live-1',
   'models/gemini-3.5-transcribe-live',
@@ -98,11 +98,9 @@ export class GeminiLiveTranscriber {
   private ws: WebSocket | null = null;
   private isReady = false;
   private stopped = false;
-  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
-  private lastServerMsgMs = 0;
-  private lastAudioSentMs = 0;
+  private attempt?: AbortController;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private buffered: { pcm: ArrayBuffer; time: number }[] = [];
   private retryCount = 0;
   private modelIdx = 0;
   private fallbackRec: { stop: () => void } | null = null;
@@ -113,7 +111,8 @@ export class GeminiLiveTranscriber {
   constructor(
     customVocabulary: string[],
     callbacks: LiveSessionCallbacks,
-    byokKey?: string
+    byokKey?: string,
+    private readonly source: 'mic' | 'tab' = 'mic'
   ) {
     this.customVocabulary = customVocabulary;
     this.callbacks = callbacks;
@@ -121,12 +120,14 @@ export class GeminiLiveTranscriber {
   }
 
   async start(): Promise<void> {
+    if (this.attempt || this.retryTimer || this.fallbackRec) return;
     this.stopped = false;
     this.retryCount = 0;
     await this.connect(false);
   }
 
   private startBrowserFallback(reason: string): boolean {
+    if (this.source === 'tab') return false;
     if (this.stopped || typeof window === 'undefined') return false;
     const win = window as unknown as {
       SpeechRecognition?: new () => {
@@ -173,6 +174,7 @@ export class GeminiLiveTranscriber {
       rec.lang = 'en-US';
 
       rec.onresult = (evt) => {
+        if (this.stopped || this.fallbackRec !== rec) return;
         let interim = '';
         let finalText = '';
         for (let i = evt.resultIndex; i < evt.results.length; i++) {
@@ -204,7 +206,8 @@ export class GeminiLiveTranscriber {
           try {
             rec.start();
           } catch {
-            // ignore restart errors
+            this.fallbackRec = null;
+            this.callbacks.onStatusChange('error', 'Browser speech stopped. Restart listening.');
           }
         }
       };
@@ -221,211 +224,159 @@ export class GeminiLiveTranscriber {
     }
   }
 
-  private scheduleRetry(reason: string) {
+  private disconnect() {
+    this.attempt?.abort();
+    this.attempt = undefined;
+    this.isReady = false;
+    const socket = this.ws;
+    this.ws = null;
+    if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000);
+  }
+
+  private recover(reason: string, retry = true) {
+    this.disconnect();
     if (this.stopped) return;
-    if (this.retryCount >= MAX_TRANSIENT_RETRIES) {
-      if (!this.startBrowserFallback(reason)) {
+    if (!retry || this.retryCount >= MAX_TRANSIENT_RETRIES) {
+      this.buffered = [];
+      if (!retry || !this.startBrowserFallback(reason)) {
+        this.stopped = true;
         this.callbacks.onStatusChange('error', reason);
       }
       return;
     }
 
-    const delayMs = Math.min(6000, 800 * Math.pow(2, this.retryCount));
-    this.retryCount += 1;
+    const delay = Math.min(6000, 800 * 2 ** this.retryCount++);
     this.modelIdx = (this.modelIdx + 1) % LIVE_TRANSCRIBE_MODELS.length;
-    this.callbacks.onStatusChange(
-      'reconnecting',
-      `Live model busy — switching & reconnecting (${this.retryCount}/${MAX_TRANSIENT_RETRIES})...`
-    );
-
-    if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
-      if (!this.stopped) {
-        this.connect(true).catch((err) => {
-          this.scheduleRetry(
-            err instanceof Error ? err.message : 'Reconnect failed'
-          );
-        });
-      }
-    }, delayMs);
+      this.retryTimer = undefined;
+      void this.connect(true);
+    }, delay);
+    this.callbacks.onStatusChange('reconnecting',
+      `Reconnecting (${this.retryCount}/${MAX_TRANSIENT_RETRIES})…`);
   }
 
-  private async connect(isReconnect: boolean): Promise<void> {
+  private async connect(reconnecting: boolean) {
     if (this.stopped) return;
+    this.disconnect();
+    const attempt = new AbortController();
+    this.attempt = attempt;
+    const { signal } = attempt;
+    const timeout = setTimeout(() => this.recover('Live connection timed out'), 12_000);
+    signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
+    this.callbacks.onStatusChange(reconnecting ? 'reconnecting' : 'connecting');
 
-    this.callbacks.onStatusChange(isReconnect ? 'reconnecting' : 'connecting');
+    try {
+      const headers: Record<string, string> = {};
+      if (this.byokKey) headers['x-gemini-key'] = this.byokKey;
+      const res = await fetch('/api/token', { method: 'POST', headers, signal });
+      const data = await res.json() as { token?: string; error?: string };
+      if (signal.aborted) return;
+      if (!res.ok || !data.token) {
+        this.recover(data.error || 'Failed to mint live transcription token',
+          res.status >= 500 || res.status === 429 || res.status === 408);
+        return;
+      }
 
-    const headers: Record<string, string> = {};
-    if (this.byokKey) {
-      headers['x-gemini-key'] = this.byokKey;
-    }
-
-    const res = await fetch('/api/token', { method: 'POST', headers });
-    const data = (await res.json()) as { token?: string; error?: string };
-
-    if (!res.ok || !data.token) {
-      throw new Error(data.error || 'Failed to mint live transcription token');
-    }
-
-    const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(
-      data.token
-    )}`;
-
-    const previousWs = this.ws;
-    const nextWs = new WebSocket(wsUrl);
-    this.ws = nextWs;
-    this.isReady = false;
-
-    nextWs.onopen = () => {
-      const model = LIVE_TRANSCRIBE_MODELS[this.modelIdx] ?? LIVE_TRANSCRIBE_MODELS[0];
-      nextWs.send(JSON.stringify(buildSetupMessage(this.customVocabulary, model)));
-    };
-
-    nextWs.onmessage = async (evt) => {
-      try {
-        const raw =
-          evt.data instanceof Blob ? await evt.data.text() : String(evt.data);
-        const parsed = parseLiveServerMessage(raw);
-
-        if (parsed.setupComplete) {
-          this.isReady = true;
-          this.retryCount = 0;
-          this.lastServerMsgMs = Date.now();
-          this.callbacks.onStatusChange('listening', '');
-          if (previousWs && previousWs !== nextWs) {
-            try {
-              previousWs.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
-              previousWs.close(1000, 'Session rotated');
-            } catch {
-              // ignore cleanup errors
-            }
+      const socket = new WebSocket(`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(data.token)}`);
+      this.ws = socket;
+      socket.binaryType = 'arraybuffer';
+      socket.onopen = () => {
+        if (signal.aborted) return;
+        socket.send(JSON.stringify(buildSetupMessage(this.customVocabulary, LIVE_TRANSCRIBE_MODELS[this.modelIdx])));
+      };
+      socket.onerror = () => {
+        if (!signal.aborted) this.recover('Live connection failed');
+      };
+      socket.onclose = ({ code, reason }) => {
+        if (signal.aborted) return;
+        this.recover(`Live stream closed (${code})`, TRANSIENT_CLOSE_CODES.has(code) ||
+          /high demand|unavailable|try again|overloaded/i.test(reason));
+      };
+      let readyAt = 0;
+      socket.onmessage = async ({ data }) => {
+        if (signal.aborted) return;
+        try {
+          const raw = data instanceof Blob ? await data.text() :
+            data instanceof ArrayBuffer ? new TextDecoder().decode(data) : String(data);
+          if (signal.aborted) return;
+          const message = parseLiveServerMessage(raw);
+          if (message.goAway) {
+            if (this.isReady && Date.now() - readyAt >= 30_000) void this.connect(true);
+            else this.recover('Live session unavailable');
+            return;
           }
-          this.scheduleRefresh();
-          this.startWatchdog();
-          return;
+          if (message.setupComplete && !this.isReady) {
+            clearTimeout(timeout);
+            readyAt = Date.now();
+            this.isReady = true;
+            this.monitor(signal);
+            const frames = this.buffered;
+            this.buffered = [];
+            for (const frame of frames) {
+              if (Date.now() - frame.time <= 5000) this.sendPcmChunk(frame.pcm);
+            }
+            this.callbacks.onStatusChange('listening', '');
+          }
+          if (message.transcriptEvent && this.isReady) {
+            this.unansweredSince = undefined;
+            this.callbacks.onTranscript(message.transcriptEvent);
+          }
+        } catch (error) {
+          console.error('Failed to parse live message:', error);
         }
-
-        this.lastServerMsgMs = Date.now();
-
-        if (parsed.goAway && !this.stopped) {
-          await this.connect(true);
-          return;
-        }
-
-        if (parsed.transcriptEvent) {
-          this.callbacks.onTranscript(parsed.transcriptEvent);
-        }
-      } catch (err) {
-        console.error('Failed to parse live message:', err);
-      }
-    };
-
-    nextWs.onerror = () => {
-      if (!this.stopped && this.ws === nextWs) {
-        this.callbacks.onStatusChange('reconnecting', 'WebSocket hiccup — retrying...');
-      }
-    };
-
-    nextWs.onclose = (evt) => {
-      if (this.stopped || this.ws !== nextWs || evt.code === 1000) return;
-
-      const reason = `Live stream closed (${evt.code}${evt.reason ? `: ${evt.reason}` : ''})`;
-      const isTransient =
-        TRANSIENT_CLOSE_CODES.has(evt.code) ||
-        /high demand|unavailable|try again|overloaded/i.test(evt.reason || '');
-
-      if (isTransient) {
-        this.scheduleRetry(reason);
-      } else {
-        this.callbacks.onStatusChange('error', reason);
-      }
-    };
+      };
+    } catch {
+      if (!signal.aborted) this.recover('Could not connect to live transcription');
+    }
   }
 
-  private startWatchdog() {
-    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-    this.watchdogTimer = setInterval(() => {
-      if (this.stopped || !this.isReady) return;
+  private unansweredSince?: number;
+  private lastAudio = 0;
+
+  private monitor(signal: AbortSignal) {
+    this.unansweredSince = undefined;
+    const stable = setTimeout(() => { this.retryCount = 0; }, 30_000);
+    const refresh = setTimeout(() => { void this.connect(true); }, SESSION_REFRESH_MS);
+    const watchdog = setInterval(() => {
       const now = Date.now();
-      // If we actively sent speech in the last 15s but heard nothing from server for >45s, socket is stale.
-      if (
-        this.lastAudioSentMs > 0 &&
-        now - this.lastAudioSentMs < 15_000 &&
-        now - this.lastServerMsgMs > 45_000
-      ) {
-        this.lastServerMsgMs = now;
-        this.connect(true).catch((err) => {
-          this.scheduleRetry(
-            err instanceof Error ? err.message : 'Watchdog reconnect failed'
-          );
-        });
+      if (this.unansweredSince !== undefined && now - this.unansweredSince >= 15_000 &&
+          now - this.lastAudio < 3000) {
+        this.recover('Transcription stopped responding');
       }
-    }, 10_000);
+    }, 2000);
+    signal.addEventListener('abort', () => {
+      clearTimeout(stable);
+      clearTimeout(refresh);
+      clearInterval(watchdog);
+    }, { once: true });
   }
 
-  private scheduleRefresh() {
-    if (this.refreshTimer) clearTimeout(this.refreshTimer);
-    this.refreshTimer = setTimeout(() => {
-      if (!this.stopped) {
-        this.connect(true).catch((err) => {
-          this.scheduleRetry(
-            err instanceof Error ? err.message : 'Reconnect failed'
-          );
-        });
-      }
-    }, SESSION_REFRESH_MS);
-  }
-
-  sendPcmChunk(pcmBuffer: ArrayBuffer) {
-    if (!this.ws || !this.isReady || this.ws.readyState !== WebSocket.OPEN) return;
-    this.lastAudioSentMs = Date.now();
-
-    this.ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          audio: {
-            data: arrayBufferToBase64(pcmBuffer),
-            mimeType: 'audio/pcm;rate=16000',
-          },
-        },
-      })
-    );
+  sendPcmChunk(pcm: ArrayBuffer) {
+    if (this.stopped || this.fallbackRec) return;
+    const now = Date.now();
+    if (!this.isReady || this.ws?.readyState !== WebSocket.OPEN) {
+      // Worklet frames are 100 ms each. Bound both memory and replay age.
+      if (this.buffered.length >= 50) this.buffered.shift();
+      this.buffered.push({ pcm, time: now });
+      return;
+    }
+    if (now - this.lastAudio > 3000) this.unansweredSince = undefined;
+    this.unansweredSince ??= now;
+    this.lastAudio = now;
+    this.ws.send(JSON.stringify({
+      realtimeInput: { audio: { data: arrayBufferToBase64(pcm), mimeType: 'audio/pcm;rate=16000' } },
+    }));
   }
 
   stop() {
     this.stopped = true;
-    this.isReady = false;
-    if (this.refreshTimer) {
-      clearTimeout(this.refreshTimer);
-      this.refreshTimer = null;
-    }
-    if (this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-    if (this.watchdogTimer) {
-      clearInterval(this.watchdogTimer);
-      this.watchdogTimer = null;
-    }
-    if (this.fallbackRec) {
-      try {
-        this.fallbackRec.stop();
-      } catch {
-        // ignore
-      }
-      this.fallbackRec = null;
-    }
-    if (this.ws) {
-      try {
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
-        }
-        this.ws.close(1000, 'Stopped by user');
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
+    this.disconnect();
+    this.buffered = [];
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    const rec = this.fallbackRec;
+    this.fallbackRec = null;
+    try { rec?.stop(); } catch { /* Already stopped by browser. */ }
     this.callbacks.onStatusChange('stopped');
   }
 }

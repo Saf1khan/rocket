@@ -2,14 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { candidateChannel, connectChannel } from '@/lib/audio-channel';
+import { AnswerScheduler } from '@/lib/answer-scheduler';
 import { extractCustomVocabulary } from '@/lib/prompts';
 import {
   INITIAL_TRANSCRIPT_STATE,
   applySmartTranscriptEvent,
-  extractLatestQuestion,
+  QuestionDetector,
   getTriggerDelayMs,
   isSelfEchoOfAnswer,
-  shouldTriggerAnswer,
   type TranscriptState,
 } from '@/lib/question-gate';
 import { GeminiLiveTranscriber } from '@/lib/live-transcribe';
@@ -314,7 +315,10 @@ export default function RocketCopilotApp() {
   const speakerVotesRef = useRef<Array<'ME' | 'INTERVIEWER'>>([]);
   const latestDisplayedAnswerRef = useRef('');
   const qaCardsRef = useRef<QaCard[]>([]);
-  const lastVoiceMsRef = useRef(0);
+  const [tabLevel, setTabLevel] = useState(0);
+  const [micNote, setMicNote] = useState('');
+  const candidateRef = useRef<GeminiLiveTranscriber | null>(null);
+  const captureId = useRef(0);
   const answersScrollRef = useRef<HTMLDivElement | null>(null);
 
   const activeSession = workspace.sessions.find((s) => s.id === activeSessionId);
@@ -326,10 +330,6 @@ export default function RocketCopilotApp() {
   useEffect(() => {
     pausedRef.current = paused;
   }, [paused]);
-
-  useEffect(() => {
-    transcriptRef.current = transcript;
-  }, [transcript]);
 
   useEffect(() => {
     activeSessionRef.current = activeSession;
@@ -346,11 +346,9 @@ export default function RocketCopilotApp() {
   const streamsRef = useRef<MediaStream[]>([]);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const visibilityHandlerRef = useRef<(() => void) | null>(null);
-  const answerAbortRef = useRef<AbortController | null>(null);
+  const [scheduler] = useState(() => new AnswerScheduler());
+  const [detector] = useState(() => new QuestionDetector());
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTriggeredRef = useRef('');
-  const lastAutoAnswerMsRef = useRef(0);
-  const isStreamingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
@@ -395,135 +393,142 @@ export default function RocketCopilotApp() {
     ) => {
       const cleanQ = questionText.trim();
       if (!cleanQ && !opts?.imageBase64) return;
-      if (!opts?.force) {
-        if (pausedRef.current) return;
-        if (isStreamingRef.current) return;
-        if (Date.now() - lastAutoAnswerMsRef.current < 10_000) return;
-        lastAutoAnswerMsRef.current = Date.now();
-      }
+      if (!opts?.force && pausedRef.current) return;
+      const history = transcriptRef.current.committedTurns;
+      const requestedAt = performance.now();
+      const elapsed = () => ((performance.now() - requestedAt) / 1000).toFixed(1);
+      return scheduler.submit(cleanQ, async (signal) => {
+        if (!opts?.force && pausedRef.current) return;
+        const sess = activeSessionRef.current;
+        const ws = workspaceRef.current;
+        const resume = ws.resumes.find((r) => r.id === sess?.resumeId) ?? ws.resumes[0];
+        const doc = ws.documents.find((d) => d.id === sess?.documentId);
 
-      lastTriggeredRef.current = cleanQ;
-      isStreamingRef.current = true;
-
-      if (answerAbortRef.current) {
-        answerAbortRef.current.abort();
-      }
-      const controller = new AbortController();
-      answerAbortRef.current = controller;
-
-      const sess = activeSessionRef.current;
-      const ws = workspaceRef.current;
-      const resume = ws.resumes.find((r) => r.id === sess?.resumeId) ?? ws.resumes[0];
-      const doc = ws.documents.find((d) => d.id === sess?.documentId);
-
-      const cardId = `qa_${Date.now()}`;
-      setStreamingCard({
-        id: cardId,
-        question: cleanQ || 'Screen / Code Photo Analysis',
-        answer: '',
-        modelUsed: sess?.model || 'gemini-3.5-flash-lite',
-        timestamp: Date.now(),
-      });
-      setAnswerMeta('Generating...');
-      answersScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (ws.byokKey.trim()) headers['x-gemini-key'] = ws.byokKey.trim();
-
-      const recentQaHistory = qaCardsRef.current
-        .slice(0, 2)
-        .reverse()
-        .flatMap((c) => [
-          { text: `[INTERVIEWER] ${c.question}` },
-          { text: `[SUGGESTED_ANSWER] ${c.answer}` },
-        ]);
-
-      try {
-        const res = await fetch('/api/answer', {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            question: cleanQ,
-            history: [
-              ...transcriptRef.current.committedTurns.slice(-6).map((t) => ({
-                text: `[${t.speaker}] ${t.text}`,
-              })),
-              ...recentQaHistory,
-            ],
-            resume: resume?.content || '',
-            documents: doc?.content || '',
-            jobDescription: sess?.jobDescription || '',
-            sessionType: sess?.sessionType || 'interview',
-            responseStyle: sess?.responseStyle || 'concise',
-            model: sess?.model || 'gemini-3.5-flash-lite',
-            imageBase64: opts?.imageBase64,
-            imageMimeType: opts?.imageMimeType,
-          }),
+        const cardId = `qa_${Date.now()}`;
+        setStreamingCard({
+          id: cardId,
+          question: cleanQ || 'Screen / Code Photo Analysis',
+          answer: '',
+          modelUsed: sess?.model || 'gemini-3.5-flash-lite',
+          timestamp: Date.now(),
         });
+        setAnswerMeta('Generating...');
+        answersScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
-        if (!res.ok || !res.body) {
-          const errJson = await res.json().catch(() => ({}));
-          throw new Error(errJson.error || `HTTP ${res.status}`);
-        }
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (ws.byokKey.trim()) headers['x-gemini-key'] = ws.byokKey.trim();
 
-        const modelUsed = res.headers.get('X-Model-Used') || 'gemini-3.5-flash-lite';
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let accumulated = '';
+        const recentQaHistory = qaCardsRef.current
+          .slice(0, 2)
+          .reverse()
+          .flatMap((c) => [
+            { text: `[INTERVIEWER] ${c.question}` },
+            { text: `[SUGGESTED_ANSWER] ${c.answer}` },
+          ]);
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          accumulated += decoder.decode(value, { stream: true });
+        try {
+          const res = await fetch('/api/answer', {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify({
+              question: cleanQ,
+              history: [
+                ...history.slice(-6).map((t) => ({
+                  text: `[${t.speaker}] ${t.text}`,
+                })),
+                ...recentQaHistory,
+              ],
+              resume: resume?.content || '',
+              documents: doc?.content || '',
+              jobDescription: sess?.jobDescription || '',
+              sessionType: sess?.sessionType || 'interview',
+              responseStyle: sess?.responseStyle || 'concise',
+              model: sess?.model || 'gemini-3.5-flash-lite',
+              imageBase64: opts?.imageBase64,
+              imageMimeType: opts?.imageMimeType,
+            }),
+          });
 
-          const trimmed = accumulated.trim();
-          if ((trimmed === '[SKIP]' || trimmed.startsWith('[SKIP]')) && !opts?.force) {
-            setStreamingCard(null);
-            setAnswerMeta('Skipped filler');
-            return;
+          if (!res.ok || !res.body) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || `HTTP ${res.status}`);
           }
 
-          if (trimmed.length >= 6 && !'[SKIP]'.startsWith(trimmed)) {
-            setStreamingCard({
+          const modelUsed = res.headers.get('X-Model-Used') || 'gemini-3.5-flash-lite';
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let accumulated = '';
+          let firstText = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (signal.aborted) return;
+            if (done) break;
+            accumulated += decoder.decode(value, { stream: true });
+
+            const trimmed = accumulated.trim();
+            if ((trimmed === '[SKIP]' || trimmed.startsWith('[SKIP]')) && !opts?.force) {
+              setStreamingCard(null);
+              setAnswerMeta('Skipped filler');
+              return;
+            }
+
+            if (trimmed && !'[SKIP]'.startsWith(trimmed) && !trimmed.startsWith('[SKIP]')) {
+              if (!firstText) {
+                firstText = elapsed();
+                setAnswerMeta(`First text ${firstText}s`);
+              }
+              setStreamingCard({
+                id: cardId,
+                question: cleanQ || 'Screen / Code Photo Analysis',
+                answer: accumulated,
+                modelUsed,
+                timestamp: Date.now(),
+              });
+            }
+          }
+
+          const finalTrimmed = accumulated.trim();
+          if (finalTrimmed && !finalTrimmed.startsWith('[SKIP]')) {
+            const doneCard: QaCard = {
               id: cardId,
               question: cleanQ || 'Screen / Code Photo Analysis',
-              answer: accumulated,
+              answer: finalTrimmed,
               modelUsed,
               timestamp: Date.now(),
-            });
+            };
+            setStreamingCard(null);
+            qaCardsRef.current = [doneCard, ...qaCardsRef.current].slice(0, 20);
+            setQaCards(qaCardsRef.current);
+            setAnswerMeta(`First text ${firstText || elapsed()}s · Total ${elapsed()}s · ${modelUsed}`);
+          } else {
+            setStreamingCard(null);
+            setAnswerMeta(opts?.force ? 'No clear question detected' : 'Skipped filler');
           }
-        }
-
-        const finalTrimmed = accumulated.trim();
-        if (finalTrimmed && !finalTrimmed.startsWith('[SKIP]')) {
-          const doneCard: QaCard = {
-            id: cardId,
-            question: cleanQ || 'Screen / Code Photo Analysis',
-            answer: finalTrimmed,
-            modelUsed,
-            timestamp: Date.now(),
-          };
+        } catch (err) {
+          if (signal.aborted || (err as Error).name === 'AbortError') return;
           setStreamingCard(null);
-          setQaCards((prev) => [doneCard, ...prev].slice(0, 20));
-          setAnswerMeta(`Answered via ${modelUsed}`);
-        } else {
-          setStreamingCard(null);
-          setAnswerMeta(opts?.force ? 'No clear question detected' : 'Skipped filler');
+          setAnswerMeta(`Error: ${err instanceof Error ? err.message : 'Answer failed'}`);
         }
-      } catch (err) {
-        if ((err as Error).name === 'AbortError') return;
-        setStreamingCard(null);
-        setAnswerMeta(`Error: ${err instanceof Error ? err.message : 'Answer failed'}`);
-      } finally {
-        isStreamingRef.current = false;
-        if (answerAbortRef.current === controller) {
-          answerAbortRef.current = null;
-        }
-      }
+      }, opts?.force);
     },
-    []
+    [scheduler]
   );
+
+  const considerQuestion = useCallback((text: string, final: boolean) => {
+    const { question, interrupt } = detector.detect(text, final);
+    if (interrupt && scheduler.interrupt(!question)) {
+      setStreamingCard(null);
+      setAnswerMeta('Waiting for revised question');
+    }
+    if (!question) return;
+    if (!captureTabAudio && isSelfEchoOfAnswer(question, latestDisplayedAnswerRef.current)) {
+      setAnswerMeta('Reading aloud — skipped');
+      return;
+    }
+    triggerAnswer(question);
+  }, [captureTabAudio, detector, scheduler, triggerAnswer]);
 
   useEffect(() => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -532,32 +537,34 @@ export default function RocketCopilotApp() {
 
     const liveText = transcript.activeTurnText || transcript.interimText || '';
     if (!liveText) return;
+    const turn = scheduler.turn;
 
-    const focusedCandidate = extractLatestQuestion(liveText);
-    const delayMs = getTriggerDelayMs(focusedCandidate);
+    const delayMs = getTriggerDelayMs(liveText);
 
     debounceTimerRef.current = setTimeout(() => {
+      const latest = transcriptRef.current;
+      if (scheduler.turn !== turn || (latest.activeTurnText || latest.interimText) !== liveText) return;
       const turnSpeaker = getCurrentTurnSpeaker();
       if (turnSpeaker === 'ME' && workspaceRef.current.voiceProfile && !captureTabAudio) {
         setAnswerMeta('Your voice detected — skipped');
         return;
       }
-      if (isSelfEchoOfAnswer(focusedCandidate, latestDisplayedAnswerRef.current)) {
-        setAnswerMeta('Reading aloud — skipped');
-        return;
-      }
-      if (shouldTriggerAnswer(focusedCandidate, lastTriggeredRef.current)) {
-        triggerAnswer(focusedCandidate);
-      }
+      considerQuestion(liveText, false);
     }, delayMs);
 
     return () => {
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, [transcript.activeTurnText, transcript.interimText, paused, status, captureTabAudio, getCurrentTurnSpeaker, triggerAnswer]);
+  }, [scheduler, transcript.activeTurnText, transcript.interimText, paused, status, captureTabAudio, getCurrentTurnSpeaker, considerQuestion]);
 
   const stopSession = useCallback(() => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    scheduler.stop();
+    detector.reset();
+    setStreamingCard(null);
+    captureId.current++;
+    candidateRef.current?.stop();
+    candidateRef.current = null;
     transcriberRef.current?.stop();
     transcriberRef.current = null;
 
@@ -570,6 +577,11 @@ export default function RocketCopilotApp() {
     }
     streamsRef.current = [];
     setMicLevel(0);
+    setTabLevel(0);
+    setMicNote('');
+    setDetectedSpeaker('UNKNOWN');
+    transcriptRef.current = { ...transcriptRef.current, activeTurnText: '', interimText: '' };
+    setTranscript(transcriptRef.current);
 
     if (visibilityHandlerRef.current) {
       document.removeEventListener('visibilitychange', visibilityHandlerRef.current);
@@ -581,12 +593,48 @@ export default function RocketCopilotApp() {
       wakeLockRef.current = null;
     }
     setStatus('stopped');
-  }, []);
+  }, [scheduler, detector]);
 
   const startLiveSession = async () => {
+    const id = ++captureId.current;
+    const current = () => captureId.current === id;
+    const keep = (stream: MediaStream) => {
+      if (!current()) {
+        stream.getTracks().forEach(track => track.stop());
+        return false;
+      }
+      streamsRef.current.push(stream);
+      return true;
+    };
+    const fail = (message: string) => {
+      if (!current()) return;
+      stopSession();
+      setStatus('error');
+      setStatusNote(message);
+    };
+    setStatus('connecting');
     try {
       setStatusNote('');
       speakerVotesRef.current = [];
+
+      let tabStream: MediaStream | null = null;
+      if (captureTabAudio) {
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          throw new Error('Tab capture unavailable. Use a supported browser or disable Tab Audio.');
+        }
+        tabStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        if (!keep(tabStream)) return;
+        const track = tabStream.getAudioTracks()[0];
+        if (!track || track.readyState !== 'live') {
+          throw new Error('Select the meeting tab and enable Share tab audio, then try again.');
+        }
+        const surface = tabStream.getVideoTracks()[0]?.getSettings().displaySurface;
+        if (surface && surface !== 'browser') {
+          throw new Error('Choose a browser tab to isolate meeting audio.');
+        }
+        track.onended = () => fail('Tab audio ended. Restart listening to share the meeting tab again.');
+        tabStream.getVideoTracks().forEach(t => t.stop());
+      }
 
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -595,19 +643,7 @@ export default function RocketCopilotApp() {
           autoGainControl: true,
         },
       });
-      streamsRef.current.push(micStream);
-
-      let tabStream: MediaStream | null = null;
-      if (captureTabAudio && navigator.mediaDevices.getDisplayMedia) {
-        tabStream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: true,
-        });
-        tabStream.getVideoTracks().forEach((t) => t.stop());
-        if (tabStream.getAudioTracks().length > 0) {
-          streamsRef.current.push(tabStream);
-        }
-      }
+      if (!keep(micStream)) return;
 
       const audioCtx = new AudioContext();
       audioCtxRef.current = audioCtx;
@@ -618,22 +654,17 @@ export default function RocketCopilotApp() {
       };
 
       const micTrack = micStream.getAudioTracks()[0];
-      if (micTrack) {
-        micTrack.onended = () => {
-          setStatusNote('Microphone disconnected by OS — tap Start Listening to resume');
-        };
-      }
+      micTrack.onended = () => {
+        if (!current()) return;
+        if (!captureTabAudio) return fail('Microphone disconnected. Reconnect and start listening again.');
+        candidateRef.current?.stop();
+        candidateRef.current = null;
+        setMicLevel(0);
+        setMicNote('Microphone disconnected. Meeting audio is still active.');
+      };
 
       await audioCtx.audioWorklet.addModule('/pcm-processor.js');
-
-      const workletNode = new AudioWorkletNode(audioCtx, 'pcm-processor');
-      const micSource = audioCtx.createMediaStreamSource(micStream);
-      micSource.connect(workletNode);
-
-      if (tabStream && tabStream.getAudioTracks().length > 0) {
-        const tabSource = audioCtx.createMediaStreamSource(tabStream);
-        tabSource.connect(workletNode);
-      }
+      if (!current()) return;
 
       const sess = activeSessionRef.current;
       const ws = workspaceRef.current;
@@ -649,59 +680,58 @@ export default function RocketCopilotApp() {
         vocab,
         {
           onStatusChange: (nextStatus, detail) => {
+            if (!current()) return;
+            if (nextStatus === 'error') return fail(detail || 'Transcription stopped. Restart listening.');
             setStatus(nextStatus);
             if (nextStatus === 'listening') {
-              setStatusNote('');
+              setStatusNote(detail || '');
+            } else if (nextStatus === 'reconnecting') {
+              if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+              transcriptRef.current = { ...transcriptRef.current, activeTurnText: '', interimText: '' };
+              setTranscript(transcriptRef.current);
+              speakerVotesRef.current = [];
+              if (detail) setStatusNote(detail);
             } else if (detail !== undefined) {
               setStatusNote(detail);
             }
           },
           onTranscript: (evt) => {
-            const turnSpeaker = getCurrentTurnSpeaker();
-            setTranscript((prev) =>
-              applySmartTranscriptEvent(prev, { ...evt, speaker: turnSpeaker })
-            );
+            const turnSpeaker = captureTabAudio ? 'INTERVIEWER' : getCurrentTurnSpeaker();
+            if (transcriberRef.current !== transcriber) return;
+            const before = transcriptRef.current;
+            const next = applySmartTranscriptEvent(before, { ...evt, speaker: turnSpeaker });
+            transcriptRef.current = next;
+            setTranscript(next);
 
             if (evt.turnComplete) {
-              const latestDone =
-                transcriptRef.current.activeTurnText ||
-                transcriptRef.current.interimText ||
-                '';
-              const focusedQ = extractLatestQuestion(latestDone);
+              const completed = next.committedTurns !== before.committedTurns
+                ? next.committedTurns.at(-1)?.text : '';
               if (
-                focusedQ &&
+                completed &&
                 sess?.autoAnswer &&
                 !pausedRef.current &&
-                (turnSpeaker !== 'ME' || !ws.voiceProfile || captureTabAudio) &&
-                !isSelfEchoOfAnswer(focusedQ, latestDisplayedAnswerRef.current) &&
-                shouldTriggerAnswer(focusedQ, lastTriggeredRef.current)
+                (turnSpeaker !== 'ME' || !ws.voiceProfile || captureTabAudio)
               ) {
-                triggerAnswer(focusedQ);
+                considerQuestion(completed, true);
+              } else {
+                detector.reset();
               }
+              scheduler.turn++;
               speakerVotesRef.current = [];
             }
           },
         },
-        ws.byokKey
+        ws.byokKey,
+        captureTabAudio ? 'tab' : 'mic'
       );
 
       transcriberRef.current = transcriber;
 
-      workletNode.port.onmessage = (
-        e: MessageEvent<{ pcm: ArrayBuffer; rms: number }>
-      ) => {
-        setMicLevel(Math.min(1, e.data.rms * 6));
-        const now = Date.now();
-        const isVadActive = e.data.rms >= 0.012;
-        if (isVadActive) {
-          lastVoiceMsRef.current = now;
-        }
-        const withinHangover = now - lastVoiceMsRef.current <= 600;
-        if (!isVadActive && !withinHangover) {
-          return;
-        }
-
-        const pcmInt16 = new Int16Array(e.data.pcm);
+      connectChannel(audioCtx, tabStream ?? micStream, tabStream ? setTabLevel : setMicLevel, pcm => {
+        if (!current()) return;
+        transcriber.sendPcmChunk(pcm);
+        if (tabStream) return;
+        const pcmInt16 = new Int16Array(pcm);
         const cls = classifySpeakerChunk(
           pcmInt16,
           workspaceRef.current.voiceProfile,
@@ -714,16 +744,44 @@ export default function RocketCopilotApp() {
             cls.speaker,
           ];
         }
-        transcriber.sendPcmChunk(e.data.pcm);
-      };
+      });
 
-      await transcriber.start();
+      const starting = transcriber.start();
+      if (tabStream && micTrack.readyState === 'live') {
+        let mergeCandidate = candidateChannel();
+        const candidate = new GeminiLiveTranscriber(vocab, {
+          onStatusChange: (state) => {
+            if (!current() || candidateRef.current !== candidate) return;
+            if (state === 'reconnecting') mergeCandidate = candidateChannel();
+            setMicNote(state === 'listening' ? '' : state === 'error'
+              ? 'Your transcript is unavailable. Meeting audio is still active.'
+              : 'Connecting microphone transcript...');
+          },
+          onTranscript: event => {
+            if (!current() || candidateRef.current !== candidate) return;
+            const next = mergeCandidate(transcriptRef.current, event);
+            if (next === transcriptRef.current) return;
+            transcriptRef.current = next;
+            setTranscript(next);
+          },
+        }, ws.byokKey);
+        candidateRef.current = candidate;
+        connectChannel(audioCtx, micStream, setMicLevel, pcm => candidate.sendPcmChunk(pcm));
+        void candidate.start().catch(() => {
+          if (current() && candidateRef.current === candidate) {
+            setMicNote('Your transcript is unavailable. Meeting audio is still active.');
+          }
+        });
+      }
 
+      await starting;
+      if (!current()) return;
       if ('wakeLock' in navigator) {
         navigator.wakeLock
           .request('screen')
           .then((sentinel) => {
-            wakeLockRef.current = sentinel;
+            if (current()) wakeLockRef.current = sentinel;
+            else void sentinel.release();
           })
           .catch(() => {});
       }
@@ -737,7 +795,8 @@ export default function RocketCopilotApp() {
             navigator.wakeLock
               .request('screen')
               .then((sentinel) => {
-                wakeLockRef.current = sentinel;
+                if (current()) wakeLockRef.current = sentinel;
+                else void sentinel.release();
               })
               .catch(() => {});
           }
@@ -746,9 +805,7 @@ export default function RocketCopilotApp() {
       visibilityHandlerRef.current = onVisibilityChange;
       document.addEventListener('visibilitychange', onVisibilityChange);
     } catch (err) {
-      stopSession();
-      setStatus('error');
-      setStatusNote(err instanceof Error ? err.message : 'Failed to start mic');
+      fail(err instanceof Error ? err.message : 'Failed to start audio');
     }
   };
 
@@ -913,6 +970,7 @@ export default function RocketCopilotApp() {
     setShowCreateModal(false);
     setActiveSessionId(newSess.id);
     setQaCards([]);
+    transcriptRef.current = INITIAL_TRANSCRIPT_STATE;
     setTranscript(INITIAL_TRANSCRIPT_STATE);
   };
 
@@ -925,7 +983,7 @@ export default function RocketCopilotApp() {
       const { base64, mimeType } = await compressImageFile(file);
       const recentText =
         transcript.activeTurnText ||
-        transcript.committedTurns[transcript.committedTurns.length - 1]?.text ||
+        transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text ||
         '';
       await triggerAnswer(recentText, {
         force: true,
@@ -942,7 +1000,7 @@ export default function RocketCopilotApp() {
       manualInput.trim() ||
       transcript.activeTurnText ||
       transcript.interimText ||
-      transcript.committedTurns[transcript.committedTurns.length - 1]?.text ||
+      transcript.committedTurns.slice().reverse().find(t => t.speaker !== 'ME')?.text ||
       '';
     if (!text) return;
     setManualInput('');
@@ -1009,6 +1067,7 @@ export default function RocketCopilotApp() {
             <label className="hidden items-center gap-1.5 text-xs text-zinc-300 sm:flex">
               <input
                 type="checkbox"
+                disabled={isRunning}
                 checked={captureTabAudio}
                 onChange={(e) => setCaptureTabAudio(e.target.checked)}
                 className="accent-[#c9f24a]"
@@ -1096,16 +1155,27 @@ export default function RocketCopilotApp() {
           <section className="order-2 flex flex-col rounded-2xl border border-white/10 bg-[#1b1529]/65 p-3 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-xl lg:order-1 lg:col-span-4 lg:p-4">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Live Hearing
+                {captureTabAudio ? 'Meeting tab' : 'Live Hearing'}
               </span>
               <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
                 <div
                   className="h-full bg-[#c9f24a] shadow-[0_0_8px_#c9f24a] transition-all duration-75"
-                  style={{ width: `${Math.round(micLevel * 100)}%` }}
+                  style={{ width: `${Math.round((captureTabAudio ? tabLevel : micLevel) * 100)}%` }}
                 />
               </div>
             </div>
 
+            {captureTabAudio && (
+              <div className="mb-2 text-xs text-zinc-400">
+                <div className="flex items-center justify-between">
+                  Your mic
+                  <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#0c0814]">
+                    <div className="h-full bg-sky-400" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+                  </div>
+                </div>
+                {micNote && <p className="mt-1 text-amber-200">{micNote}</p>}
+              </div>
+            )}
             <div className="max-h-24 flex-1 space-y-1.5 overflow-y-auto text-xs lg:max-h-[65vh]">
               {currentLive && (
                 <div className="rounded-xl border border-[#c9f24a]/30 bg-[#c9f24a]/10 p-2 text-zinc-100">
@@ -1478,6 +1548,7 @@ export default function RocketCopilotApp() {
                             type="button"
                             onClick={() => {
                               setQaCards([]);
+                              transcriptRef.current = INITIAL_TRANSCRIPT_STATE;
                               setTranscript(INITIAL_TRANSCRIPT_STATE);
                               setActiveSessionId(sess.id);
                             }}

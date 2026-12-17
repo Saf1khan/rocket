@@ -53,7 +53,7 @@ export function applySmartTranscriptEvent(
       nextTurns = [
         ...nextTurns,
         {
-          id: `${now}-${nextTurns.length}`,
+          id: `${now}-${event.speaker ?? 'INTERVIEWER'}-${nextTurns.length}`,
           text: finalText,
           speaker: event.speaker ?? 'INTERVIEWER',
           timestamp: now,
@@ -129,6 +129,11 @@ export function extractLatestQuestion(utterance: string): string {
   return sentences.slice(-2).join(' ').trim();
 }
 
+const REQUEST = /^(?:(?:and|so|now|next|please|okay|ok|then|also|well|actually)[,\s]+)*(?:what|why|how|when|where|which|who|whose|tell me|walk (?:me|us) through|describe|explain|design|implement|build|write|solve|scale|optimize|compare|contrast|define|show me|give (?:me|us)|difference between|let's talk about|(?:can|could|would|will|do|did|have|are) you|(?:is|are|does|do|can|would) (?:it|this|that|there|we)|what about|any (?:other|drawbacks|alternatives|questions))\b/i;
+const FOLLOW_UP = /^(?:why|how|what else|then what|any drawbacks|another approach|time complexity|space complexity|trade-?offs|in [\w+#.]+)\?$/i;
+const INCOMPLETE = /(?:[,:\u2014-]|\.\.\.|…|\b(?:a|an|the|your|our|and|or|with|about|between|using|into|for|of|to|from|if|because|how would you|how do you|can you|could you|would you|tell me|give me|what is|what are|explain|implement)|\byou design)$/i;
+const REPHRASE = /\b(?:let me (?:rephrase|reword|start over)|scratch that|never mind|ignore (?:that|my last question)|i mean|what i meant was|sorry[, ]+instead)\b[,.?!:\s-]*/i;
+
 export function shouldTriggerAnswer(
   utterance: string,
   lastTriggeredUtterance = ''
@@ -149,10 +154,43 @@ export function shouldTriggerAnswer(
   if (FILLER_REGEX.test(trimmed)) return false;
 
   const wordCount = normalized.split(' ').filter(Boolean).length;
-  if (trimmed.endsWith('?') && wordCount >= 3) return true;
-  if (QUESTION_CUE_REGEX.test(trimmed) && wordCount >= 3) return true;
+  if (FOLLOW_UP.test(trimmed)) return true;
+  if (INCOMPLETE.test(trimmed) || REPHRASE.test(trimmed)) return false;
+  if (trimmed.endsWith('?')) return wordCount >= 2;
+  return wordCount >= 2 && trimmed.split(/[,;:.!]\s+/).some(part => REQUEST.test(part));
+}
 
-  return wordCount >= 7;
+// Previews are read-only. Only a final interviewer turn can carry a fragment forward.
+export class QuestionDetector {
+  private fragment = '';
+  private expires = 0;
+
+  reset() {
+    this.fragment = '';
+    this.expires = 0;
+  }
+
+  detect(text: string, final: boolean, now = Date.now()) {
+    const parts = text.trim().split(REPHRASE);
+    const interrupt = parts.length > 1;
+    let candidate = parts.at(-1)!.trim();
+    if (!interrupt && this.fragment && now < this.expires && candidate &&
+        !normalizeText(candidate).startsWith(normalizeText(this.fragment)) &&
+        (!REQUEST.test(candidate) || /^(?:design|build|implement|scale|optimize)\b/i.test(candidate)) &&
+        !FILLER_REGEX.test(candidate)) {
+      candidate = this.fragment + ' ' + candidate;
+    }
+    if (final) this.reset();
+    if (INCOMPLETE.test(candidate)) {
+      if (final && REQUEST.test(candidate)) {
+        this.fragment = candidate.replace(/[,:\u2014-]+$|\.{3}$|…$/, '').slice(0, 500);
+        this.expires = now + 5000;
+      }
+      return { interrupt, question: '' };
+    }
+    const focused = extractLatestQuestion(candidate);
+    return { interrupt, question: shouldTriggerAnswer(focused) ? focused : '' };
+  }
 }
 
 export function getTriggerDelayMs(utterance: string): number {

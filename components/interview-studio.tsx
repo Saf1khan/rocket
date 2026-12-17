@@ -20,7 +20,7 @@ function LiveCaption({ text }: { text: string }) {
 
   return (
     <div className="shrink-0 border-b border-white/10 bg-black/15 px-4 py-2 sm:px-5">
-      <h2 className="mb-1 text-xs font-semibold text-[#cef574]">Live transcript</h2>
+      <h2 className="mb-1 text-xs font-semibold text-[#cef574]">Interviewer · Live transcript</h2>
       <p ref={line} className="max-h-[min(15dvh,4.5rem)] overflow-y-auto overscroll-contain text-base leading-6 text-zinc-100 [overflow-wrap:anywhere]">
         {text || 'Waiting for speech…'}
       </p>
@@ -107,6 +107,7 @@ type StudioProps = {
   tabLevel: number;
   transcript: TranscriptState;
   cards: QaCard[];
+  onDisplayedAnswer: (answer: string) => void;
   streaming: QaCard | null;
   meta: string;
   lastQuestion: string;
@@ -191,6 +192,10 @@ export function InterviewStudio(p: StudioProps) {
   const cards = p.streaming ? [p.streaming, ...p.cards] : p.cards;
   const index = Math.max(0, cards.findIndex(card => card.id === selected));
   const card = cards[index];
+  const { onDisplayedAnswer } = p;
+  useEffect(() => {
+    onDisplayedAnswer(card?.answer || '');
+  }, [card?.answer, onDisplayedAnswer]);
   const draft = liveDraft(p.transcript);
   const caption = draft || p.transcript.committedTurns.at(-1)?.text || '';
   const question = manual.trim() || p.lastQuestion;
@@ -253,7 +258,9 @@ export function InterviewStudio(p: StudioProps) {
     <div className="space-y-3 border-b border-white/10 pb-4">
       {p.tabAudio && <Meter label="Meeting tab" level={p.tabLevel} />}
       <Meter label="Microphone" level={p.micLevel} />
-      {p.voiceId && !p.tabAudio && <p className="text-xs text-zinc-400">Voice ID · {p.speaker === 'ME' ? 'You' : p.speaker === 'INTERVIEWER' ? 'Interviewer' : 'Ready'}</p>}
+      {!p.tabAudio && <p className="text-xs text-zinc-400">{p.voiceId
+        ? 'Voice ID · ' + (p.speaker === 'ME' ? 'Your voice filtered' : p.speaker === 'INTERVIEWER' ? 'Interviewer' : 'Ready')
+        : 'Voice ID is off. Set it up on this device to help hide your speech.'}</p>}
     </div>
     <div className="min-h-0 flex-1 space-y-5 overflow-y-auto py-4 text-sm leading-relaxed [overflow-wrap:anywhere]">
       {draft && <p className="text-[#cef574]">{draft}</p>}
@@ -429,6 +436,7 @@ export function InterviewStudio(p: StudioProps) {
           </label>
           <p className="text-xs text-zinc-400">{running ? 'Stop listening before changing audio sources.' : 'Select the meeting tab and enable audio sharing when prompted. Only tab speech will trigger answers in this mode.'}</p>
           {!running && <button className={button} onClick={() => setPanel('readiness')}>Check readiness</button>}
+          {!p.tabAudio && <p className="text-xs text-zinc-400">Pause hides microphone captions and stops automatic answers while you speak. Audio processing continues. Saved reviews can still include your speech.</p>}
           <div className="space-y-2 border-t border-white/10 pt-4 text-xs text-zinc-300">
             <h3 className="font-semibold">Keyboard shortcuts</h3>
             <p>F · Focus mode &nbsp; / · Type question &nbsp; M · My turn</p>

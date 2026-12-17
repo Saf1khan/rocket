@@ -1,8 +1,12 @@
-export interface VoiceProfile {
+interface VoiceSample {
   spectralVector: number[];
   pitchHz: number;
   sampleCount: number;
+}
+
+export interface VoiceProfile extends VoiceSample {
   createdAt: number;
+  samples?: VoiceSample[];
 }
 
 export interface VoiceClassification {
@@ -106,14 +110,14 @@ export function extractVoiceFeatures(
   };
 }
 
-export function buildVoiceProfile(chunks: Int16Array[], sampleRate = 16000): VoiceProfile | null {
+type Features = NonNullable<ReturnType<typeof extractVoiceFeatures>>;
+
+function summarize(features: Features[]): VoiceSample {
   const sumVec = new Array<number>(BAND_FREQS.length).fill(0);
   const pitches: number[] = [];
   let count = 0;
 
-  for (const chunk of chunks) {
-    const feat = extractVoiceFeatures(chunk, sampleRate);
-    if (!feat) continue;
+  for (const feat of features) {
     for (let i = 0; i < BAND_FREQS.length; i++) {
       sumVec[i] += feat.spectralVector[i];
     }
@@ -122,8 +126,6 @@ export function buildVoiceProfile(chunks: Int16Array[], sampleRate = 16000): Voi
     }
     count++;
   }
-
-  if (count < 3) return null;
 
   const avgVec = normalizeVector(sumVec.map((v) => v / count));
   pitches.sort((a, b) => a - b);
@@ -134,8 +136,58 @@ export function buildVoiceProfile(chunks: Int16Array[], sampleRate = 16000): Voi
     spectralVector: avgVec,
     pitchHz: Math.round(medianPitch),
     sampleCount: count,
-    createdAt: Date.now(),
   };
+}
+
+export function buildVoiceProfile(chunks: Int16Array[], sampleRate = 16000): VoiceProfile | null {
+  const features = chunks.map(chunk => extractVoiceFeatures(chunk, sampleRate))
+    .filter((feat): feat is Features => !!feat);
+  return features.length < 3 ? null : { ...summarize(features), createdAt: Date.now() };
+}
+
+export const voicePrompts = [
+  'Introduce yourself naturally. Describe your role, what you work on and a project you enjoyed.',
+  'Read at your usual pace. “When a project gets complicated, I break it into smaller steps. I test each change and share the results with my team.”',
+  'Read a little more softly, as if answering a follow-up. “What did I learn? Asking questions early helped me catch mistakes and finish the work on time.”',
+];
+
+// Each worklet frame represents 100 ms. Count actual audio, not permission or setup time.
+const framesPerPrompt = 100;
+export const enrollmentFrames = framesPerPrompt * voicePrompts.length;
+
+export class VoiceEnrollment {
+  private sections = voicePrompts.map(() => [] as Features[]);
+  private clipped = 0;
+  private frames = 0;
+
+  add(pcm: Int16Array) {
+    if (this.frames >= enrollmentFrames) return this.frames;
+    const section = this.sections[Math.floor(this.frames++ / framesPerPrompt)];
+    let peaks = 0;
+    for (const value of pcm) if (Math.abs(value) >= 32700) peaks++;
+    if (peaks > pcm.length * 0.01) this.clipped++;
+    else {
+      const features = extractVoiceFeatures(pcm, 16000, 0.006);
+      if (features?.pitchHz) section.push(features);
+    }
+    return this.frames;
+  }
+
+  finish(): VoiceProfile {
+    if (this.frames < enrollmentFrames) throw new Error('Recording interrupted. Please retry.');
+    if (this.clipped > enrollmentFrames * 0.1) throw new Error('Audio distorted. Move a little farther from the microphone and retry.');
+    const weak = this.sections.findIndex(section => section.length < 20);
+    if (weak !== -1) throw new Error(`Too little clear speech in part ${weak + 1}. Retry in a quiet room and speak throughout each part.`);
+    return { ...summarize(this.sections.flat()), createdAt: Date.now(), samples: this.sections.map(summarize) };
+  }
+}
+
+function similarity(feat: Features, profile: VoiceSample) {
+  const dot = feat.spectralVector.reduce((sum, value, i) => sum + value * (profile.spectralVector[i] ?? 0), 0);
+  const spectral = Math.max(0, Math.min(1, (dot + 1) / 2));
+  if (!feat.pitchHz || !profile.pitchHz) return spectral;
+  const distance = Math.abs(feat.pitchHz - profile.pitchHz) / profile.pitchHz;
+  return spectral * 0.7 + Math.max(0, 1 - distance * 1.4) * 0.3;
 }
 
 export function classifySpeakerChunk(
@@ -159,17 +211,11 @@ export function classifySpeakerChunk(
     };
   }
 
-  let dot = 0;
-  for (let i = 0; i < BAND_FREQS.length; i++) {
-    dot += feat.spectralVector[i] * (profile.spectralVector[i] ?? 0);
-  }
-  const spectralSim = Math.max(0, Math.min(1, (dot + 1) / 2));
-
-  let score = spectralSim;
-  if (feat.pitchHz !== null && profile.pitchHz > 0) {
-    const pitchDiffRatio = Math.abs(feat.pitchHz - profile.pitchHz) / profile.pitchHz;
-    const pitchScore = Math.max(0, 1 - pitchDiffRatio * 1.4);
-    score = spectralSim * 0.7 + pitchScore * 0.3;
+  const overall = similarity(feat, profile);
+  let score = overall;
+  // Require support from the overall profile even for a close reading-style match.
+  for (const sample of profile.samples ?? []) {
+    score = Math.max(score, 0.5 * overall + 0.5 * similarity(feat, sample));
   }
 
   return {

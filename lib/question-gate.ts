@@ -86,30 +86,28 @@ export function normalizeText(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-const ECHO_STOP_WORDS = new Set([
-  'the', 'a', 'an', 'is', 'are', 'to', 'of', 'and', 'or', 'in', 'on', 'for',
-  'with', 'that', 'this', 'it', 'we', 'i', 'you', 'can', 'would', 'if', 'so',
-]);
+function speechWords(text: string): string[] {
+  return text.toLowerCase().replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
+}
 
 export function isSelfEchoOfAnswer(
   utterance: string,
   displayedAnswer: string
 ): boolean {
-  const cleanU = normalizeText(utterance).replace(/[^a-z0-9\s]/g, '');
-  const cleanA = normalizeText(displayedAnswer).replace(/[^a-z0-9\s]/g, '');
-  if (!cleanU || !cleanA) return false;
-
-  const uWords = cleanU
-    .split(' ')
-    .filter((w) => w.length > 2 && !ECHO_STOP_WORDS.has(w));
-  if (uWords.length < 4) return false;
-
-  const answerWordSet = new Set(cleanA.split(' ').filter(Boolean));
+  if (!displayedAnswer || !utterance) return false;
+  const words = speechWords(utterance);
+  const answer = speechWords(displayedAnswer);
+  if (words.length < 2 || !answer.length) return false;
+  // Check contiguous phrases, not just shared technical vocabulary.
+  const exact = (' ' + answer.join(' ') + ' ').includes(' ' + words.join(' ') + ' ');
+  if (exact && (words.length >= 4 || /^(i|we|my|our|id|im|ive)$/.test(words[0] ?? ''))) return true;
+  if (words.length < 6 || REQUEST.test(utterance.trim())) return false;
+  const pairs = new Set(answer.slice(1).map((word, i) => answer[i] + ' ' + word));
   let matched = 0;
-  for (const w of uWords) {
-    if (answerWordSet.has(w)) matched++;
+  for (let i = 1; i < words.length; i++) {
+    if (pairs.has(words[i - 1] + ' ' + words[i])) matched++;
   }
-  return matched / uWords.length >= 0.65;
+  return matched / (words.length - 1) >= 0.65;
 }
 
 export function extractLatestQuestion(utterance: string): string {

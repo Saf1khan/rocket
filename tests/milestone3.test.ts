@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildVoiceProfile,
+  VoiceEnrollment,
   classifySpeakerChunk,
 } from '@/lib/voiceprint';
 import { shouldTriggerAnswer } from '@/lib/question-gate';
@@ -19,6 +20,38 @@ function makeHarmonicVoiceChunk(f0Hz: number, tilt: number, len = 1600): Int16Ar
 }
 
 describe('voiceprint enrollment and speaker classification', () => {
+  it('learns three styles and improves the score for a softer reading voice', () => {
+    const enrollment = new VoiceEnrollment();
+    const styles = [makeHarmonicVoiceChunk(130, 0.7), makeHarmonicVoiceChunk(138, 0.6),
+      makeHarmonicVoiceChunk(167, 0.3).map(value => Math.round(value / 8))];
+    for (const style of styles) {
+      for (let i = 0; i < 100; i++) enrollment.add(style);
+    }
+    const profile = enrollment.finish();
+    expect(profile.samples).toHaveLength(3);
+    expect(profile.sampleCount).toBe(300);
+    expect(JSON.stringify(profile).length).toBeLessThan(3000);
+    const soft = classifySpeakerChunk(styles[2], profile);
+    expect(soft.speaker).toBe('ME');
+    expect(soft.confidence).toBeGreaterThan(classifySpeakerChunk(styles[2], { ...profile, samples: undefined }).confidence);
+    expect(classifySpeakerChunk(makeHarmonicVoiceChunk(240, 0.1), profile).speaker).toBe('INTERVIEWER');
+  });
+
+  it('rejects interrupted, clipped, silent and noisy samples', () => {
+    expect(() => new VoiceEnrollment().finish()).toThrow(/interrupted/);
+    let seed = 5;
+    const noise = Int16Array.from({ length: 1600 }, () => {
+      seed = (seed * 16807) % 2147483647;
+      return seed % 8000 - 4000;
+    });
+    const voice = makeHarmonicVoiceChunk(130, 0.7);
+    for (const bad of [new Int16Array(1600), noise, new Int16Array(1600).fill(32767)]) {
+      const enrollment = new VoiceEnrollment();
+      for (let i = 0; i < 300; i++) enrollment.add(i >= 100 && i < 200 ? bad : voice);
+      expect(() => enrollment.finish()).toThrow(/part 2|distorted/);
+    }
+  });
+
   it('recognizes enrolled voice as ME and distinct speaker as INTERVIEWER', () => {
     const myChunks = [
       makeHarmonicVoiceChunk(130, 0.7),

@@ -14,6 +14,7 @@ import { useWorkspace } from '@/components/use-workspace';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { candidateChannel, connectChannel, requestAudio } from '@/lib/audio-channel';
 import { AnswerScheduler } from '@/lib/answer-scheduler';
+import { InterviewerChannel, micSpeaker } from '@/lib/interviewer-channel';
 import { ConversationMemory } from '@/lib/conversation-memory';
 import { CandidateProfileEditor } from '@/components/candidate-profile-editor';
 import { AnswerPreferences } from '@/components/answer-preferences';
@@ -23,7 +24,6 @@ import type { Refinement } from '@/lib/refinement';
 import { answerMaterials, extractCustomVocabulary } from '@/lib/prompts';
 import {
   INITIAL_TRANSCRIPT_STATE,
-  applySmartTranscriptEvent,
   liveDraft,
   QuestionDetector,
   schedulePreview,
@@ -33,9 +33,10 @@ import {
 } from '@/lib/question-gate';
 import { GeminiLiveTranscriber } from '@/lib/live-transcribe';
 import {
-  buildVoiceProfile,
+  enrollmentFrames, voicePrompts,
   classifySpeakerChunk,
 } from '@/lib/voiceprint';
+import { recordVoice } from '@/lib/voice-enrollment';
 import {
   createNewSession,
   createSavedDocument,
@@ -231,6 +232,8 @@ function WorkspaceApp({ user }: { user: User | null }) {
   const [enrolling, setEnrolling] = useState(false);
   const [enrollProgress, setEnrollProgress] = useState(0);
   const [enrollMsg, setEnrollMsg] = useState('');
+  const recording = useRef<AbortController | null>(null);
+  useEffect(() => () => recording.current?.abort(), [activeTab, showCreateModal, activeSessionId]);
 
   // Live Copilot State
   const [status, setStatus] = useState<'idle' | 'connecting' | 'listening' | 'reconnecting' | 'stopped' | 'error'>('idle');
@@ -249,7 +252,9 @@ function WorkspaceApp({ user }: { user: User | null }) {
   const transcriptRef = useRef(transcript);
   const activeSessionRef = useRef<InterviewSession | undefined>(undefined);
   const speakerVotesRef = useRef<Array<'ME' | 'INTERVIEWER'>>([]);
-  const latestDisplayedAnswerRef = useRef('');
+  const displayedAnswer = useRef('');
+  const rememberDisplayed = useCallback((answer: string) => { displayedAnswer.current = answer; }, []);
+  const [interviewer] = useState(() => new InterviewerChannel());
   const qaCardsRef = useRef<QaCard[]>([]);
   const [tabLevel, setTabLevel] = useState(0);
   const [micNote, setMicNote] = useState('');
@@ -272,9 +277,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
 
   useEffect(() => {
     qaCardsRef.current = qaCards;
-    latestDisplayedAnswerRef.current =
-      streamingCard?.answer || qaCards[0]?.answer || '';
-  }, [streamingCard?.answer, qaCards]);
+  }, [qaCards]);
 
   const transcriberRef = useRef<GeminiLiveTranscriber | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -289,13 +292,6 @@ function WorkspaceApp({ user }: { user: User | null }) {
   const resumePdfInputRef = useRef<HTMLInputElement | null>(null);
   const docPdfInputRef = useRef<HTMLInputElement | null>(null);
 
-
-  const getCurrentTurnSpeaker = useCallback((): 'ME' | 'INTERVIEWER' => {
-    const recentVotes = speakerVotesRef.current.slice(-8);
-    if (recentVotes.length === 0) return 'INTERVIEWER';
-    const meCount = recentVotes.filter((v) => v === 'ME').length;
-    return meCount / recentVotes.length >= 0.6 ? 'ME' : 'INTERVIEWER';
-  }, []);
 
   const triggerAnswer = useCallback(
     async (
@@ -437,7 +433,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
       setAnswerMeta('Waiting for revised question');
     }
     if (!question) return;
-    if (!captureTabAudio && isSelfEchoOfAnswer(question, latestDisplayedAnswerRef.current)) {
+    if (!captureTabAudio && isSelfEchoOfAnswer(question, displayedAnswer.current)) {
       setAnswerMeta('Reading aloud — skipped');
       return;
     }
@@ -459,8 +455,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
     cancelPreview.current = schedulePreview(preview.question || liveText, () => lastSpeech.current, () => {
       const latest = transcriptRef.current;
       if (scheduler.turn !== turn || liveDraft(latest) !== liveText) return;
-      const turnSpeaker = getCurrentTurnSpeaker();
-      if (turnSpeaker === 'ME' && workspaceRef.current.voiceProfile && !captureTabAudio) {
+      if (micSpeaker(speakerVotesRef.current) !== 'INTERVIEWER' && workspaceRef.current.voiceProfile && !captureTabAudio) {
         setAnswerMeta('Your voice detected — skipped');
         return;
       }
@@ -468,7 +463,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
     });
 
     return cancelPreview.current;
-  }, [detector, scheduler, liveText, paused, status, captureTabAudio, getCurrentTurnSpeaker, considerQuestion]);
+  }, [detector, scheduler, liveText, paused, status, captureTabAudio, considerQuestion]);
 
   const stopSession = useCallback(() => {
     recorder.current?.listening(false);
@@ -534,6 +529,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
     try {
       setStatusNote('');
       speakerVotesRef.current = [];
+      interviewer.reset();
 
       let tabStream: MediaStream | null = null;
       if (useTab) {
@@ -593,6 +589,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
               transcriptRef.current = { ...transcriptRef.current, activeTurnText: '', interimText: '' };
               setTranscript(transcriptRef.current);
               speakerVotesRef.current = [];
+              interviewer.reset();
               if (detail) setStatusNote(detail);
             } else if (detail !== undefined) {
               setStatusNote(detail);
@@ -601,29 +598,27 @@ function WorkspaceApp({ user }: { user: User | null }) {
           onTranscript: (evt) => {
             if (!current() || transcriberRef.current !== transcriber) return;
             if (dictate) return dictate(evt);
-            const turnSpeaker = useTab ? 'INTERVIEWER' :
-              pausedRef.current ? 'ME' : getCurrentTurnSpeaker();
-            const before = transcriptRef.current;
-            const next = applySmartTranscriptEvent(before, { ...evt, speaker: turnSpeaker });
-            transcriptRef.current = next;
-            setTranscript(next);
+            const { visible, turn, reading } = interviewer.update(transcriptRef.current, evt, useTab ? undefined : {
+              paused: pausedRef.current,
+              votes: speakerVotesRef.current,
+              enrolled: Boolean(workspaceRef.current.voiceProfile),
+              answers: [displayedAnswer.current, qaCardsRef.current[0]?.answer || ''],
+            });
+            transcriptRef.current = visible;
+            setTranscript(visible);
 
             if (evt.turnComplete) {
               cancelPreview.current?.();
-              const turn = next.committedTurns !== before.committedTurns
-                ? next.committedTurns.at(-1) : undefined;
-              if (turn) {
-                memory.record(turn);
+              if (turn && turn.speaker !== 'UNKNOWN') {
+                if (!reading) memory.record(turn);
                 recorder.current?.recordTurn(turn);
               }
-              const completed = turn?.text;
               if (
-                completed &&
+                turn?.speaker === 'INTERVIEWER' &&
                 sess?.autoAnswer &&
-                !pausedRef.current &&
-                (turnSpeaker !== 'ME' || !ws.voiceProfile || useTab)
+                !pausedRef.current
               ) {
-                considerQuestion(completed, true);
+                considerQuestion(turn.text, true);
               } else {
                 detector.reset();
               }
@@ -651,11 +646,11 @@ function WorkspaceApp({ user }: { user: User | null }) {
           workspaceRef.current.voiceThreshold
         );
         if (cls.isSpeech && cls.speaker !== 'UNKNOWN') {
-          setDetectedSpeaker(cls.speaker);
           speakerVotesRef.current = [
             ...speakerVotesRef.current.slice(-18),
             cls.speaker,
           ];
+          setDetectedSpeaker(micSpeaker(speakerVotesRef.current));
         }
       });
 
@@ -676,11 +671,9 @@ function WorkspaceApp({ user }: { user: User | null }) {
             if (next === transcriptRef.current) return;
             const turn = next.committedTurns.at(-1);
             if (turn) {
-              memory.record(turn);
+              if (!isSelfEchoOfAnswer(turn.text, displayedAnswer.current)) memory.record(turn);
               recorder.current?.recordTurn(turn);
             }
-            transcriptRef.current = next;
-            setTranscript(next);
           },
         }, ws.byokKey);
         candidateRef.current = candidate;
@@ -742,43 +735,29 @@ function WorkspaceApp({ user }: { user: User | null }) {
   }, [activeSessionId, activeSession, memory, stopSession]);
 
   const handleVoiceEnrollment = async () => {
+    if (recording.current) {
+      recording.current.abort();
+      return;
+    }
+    const controller = new AbortController();
+    recording.current = controller;
     setEnrolling(true);
     setEnrollProgress(0);
-    setEnrollMsg('Read the sample paragraph aloud for 6 seconds...');
-
+    setEnrollMsg('Waiting for microphone access…');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const ctx = new AudioContext();
-      await ctx.audioWorklet.addModule('/pcm-processor.js');
-      const node = new AudioWorkletNode(ctx, 'pcm-processor');
-      const src = ctx.createMediaStreamSource(stream);
-      src.connect(node);
-
-      const chunks: Int16Array[] = [];
-      const started = Date.now();
-      const durationMs = 6000;
-
-      node.port.onmessage = (e: MessageEvent<{ pcm: ArrayBuffer }>) => {
-        chunks.push(new Int16Array(e.data.pcm.slice(0)));
-        const pct = Math.min(100, Math.round(((Date.now() - started) / durationMs) * 100));
-        setEnrollProgress(pct);
-      };
-
-      await new Promise((r) => setTimeout(r, durationMs));
-
-      stream.getTracks().forEach((t) => t.stop());
-      await ctx.close();
-
-      const profile = buildVoiceProfile(chunks);
-      if (!profile) {
-        setEnrollMsg('Could not hear clear speech — speak closer and retry.');
-      } else {
-        persistWorkspace((prev) => ({ ...prev, voiceProfile: profile }));
-        setEnrollMsg(`Voiceprint ready! Pitch ~${profile.pitchHz}Hz`);
-      }
+      const profile = await recordVoice(controller.signal, frames => {
+        setEnrollProgress(Math.round(frames * 100 / enrollmentFrames));
+        if (frames % 100 === 0 && frames < enrollmentFrames) {
+          setEnrollMsg(`Part ${frames / 100 + 1} of 3 · ${voicePrompts[frames / 100]}`);
+        }
+      });
+      controller.signal.throwIfAborted();
+      persistWorkspace(prev => ({ ...prev, voiceProfile: profile }));
+      setEnrollMsg('Voice ID ready. Three samples analyzed on this device.');
     } catch (err) {
-      setEnrollMsg(err instanceof Error ? err.message : 'Mic enrollment failed');
+      setEnrollMsg(controller.signal.aborted ? 'Recording cancelled.' : err instanceof Error ? err.message : 'Mic enrollment failed');
     } finally {
+      recording.current = null;
       setEnrolling(false);
     }
   };
@@ -910,7 +889,7 @@ function WorkspaceApp({ user }: { user: User | null }) {
     setStatusNote('');
     setStatus('idle');
     qaCardsRef.current = [];
-    latestDisplayedAnswerRef.current = '';
+    displayedAnswer.current = '';
     setQaCards([]);
     setAnswerMeta('');
     setPaused(false);
@@ -993,13 +972,27 @@ function WorkspaceApp({ user }: { user: User | null }) {
         tabLevel={tabLevel}
         transcript={transcript}
         cards={qaCards}
+        onDisplayedAnswer={rememberDisplayed}
         streaming={streamingCard}
         meta={answerMeta}
         lastQuestion={lastQuestion}
         onTabAudio={setCaptureTabAudio}
         onListen={() => startLiveSession()}
         onStop={stopSession}
-        onPause={() => setPaused(p => !p)}
+        onPause={() => {
+          pausedRef.current = !pausedRef.current;
+          setPaused(pausedRef.current);
+          if (pausedRef.current && !captureTabAudio) {
+            cancelPreview.current?.();
+            if (liveDraft(transcriptRef.current)) {
+              const { visible } = interviewer.update(transcriptRef.current, {}, {
+                paused: true, enrolled: false, votes: [], answers: [],
+              });
+              transcriptRef.current = visible;
+              setTranscript(visible);
+            }
+          }
+        }}
         onExit={() => finishSession(activeSession)}
         saveText={saveText}
         onRetention={enabled => {
@@ -1256,10 +1249,10 @@ function WorkspaceApp({ user }: { user: User | null }) {
                       <p className="text-xs font-semibold text-emerald-700">
                         {workspace.voiceProfile
                           ? '2. Voice ID Calibrated ✓'
-                          : '2. Record Your Voice (6s) →'}
+                          : '2. Record Your Voice (30s) →'}
                       </p>
                       <p className="mt-1 text-xs text-zinc-600">
-                        Recognizes your voice and ignores your own answers automatically.
+                        Helps keep your speech out of live interviewer captions and automatic answers.
                       </p>
                     </button>
                   </div>
@@ -1506,17 +1499,20 @@ function WorkspaceApp({ user }: { user: User | null }) {
                     Voice Recognition Setup
                   </h1>
                   <p className="text-sm text-zinc-600">
-                    Enroll your voice once so Rocket recognizes you vs. the interviewer.
+                    Record your voice on the device you use for interviews. Voice ID helps filter your speech from live captions and auto-answer.
                   </p>
                 </div>
 
                 <div className="space-y-4 rounded-2xl border border-white/90 bg-white/80 p-6 shadow-sm backdrop-blur-md">
                   <div className="rounded-xl border border-zinc-200/80 bg-white/90 p-4 text-sm text-zinc-700">
                     <p className="mb-1 text-xs font-semibold uppercase text-emerald-700">
-                      Read aloud for 6 seconds:
+                      30 seconds · Three 10-second parts
                     </p>
-                    “Hi, I’m a software engineer experienced in building scalable backend APIs,
-                    distributed caching with Redis, and real-time microservices in production.”
+                    {enrolling ? <span role="status">{enrollMsg}</span> : <>
+                      Start with a natural introduction, then read two short passages at different volumes.
+                      Only voice measurements are saved on this device. The recording is discarded.
+                      {workspace.voiceProfile && !workspace.voiceProfile.samples && ' Your earlier profile still works. Record again to upgrade.'}
+                    </>}
                   </div>
 
                   {enrolling && (
@@ -1531,23 +1527,23 @@ function WorkspaceApp({ user }: { user: User | null }) {
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      disabled={enrolling}
                       onClick={handleVoiceEnrollment}
                       className="rounded-xl bg-zinc-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-600 disabled:opacity-50"
                     >
                       {enrolling
-                        ? `Recording (${enrollProgress}%)...`
+                        ? `Cancel · ${enrollProgress}%`
                         : workspace.voiceProfile
-                        ? 'Re-record My Voice (6s)'
-                        : 'Record My Voice (6s)'}
+                        ? 'Re-record My Voice (30s)'
+                        : 'Record My Voice (30s)'}
                     </button>
 
-                    {workspace.voiceProfile && (
+                    {workspace.voiceProfile && !enrolling && (
                       <button
                         type="button"
-                        onClick={() =>
-                          persistWorkspace((p) => ({ ...p, voiceProfile: null }))
-                        }
+                        onClick={() => {
+                          persistWorkspace((p) => ({ ...p, voiceProfile: null }));
+                          setEnrollMsg('');
+                        }}
                         className="rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
                       >
                         Clear Voiceprint
@@ -1555,8 +1551,8 @@ function WorkspaceApp({ user }: { user: User | null }) {
                     )}
                   </div>
 
-                  {enrollMsg && (
-                    <p className="text-xs font-medium text-emerald-700">{enrollMsg}</p>
+                  {!enrolling && enrollMsg && (
+                    <p role="status" className="text-sm font-medium text-zinc-700">{enrollMsg}</p>
                   )}
 
                   {workspace.voiceProfile && (
@@ -1859,25 +1855,24 @@ function WorkspaceApp({ user }: { user: User | null }) {
                         </p>
                         <p className="text-[11px] text-zinc-500">
                           {workspace.voiceProfile
-                            ? `Calibrated (~${workspace.voiceProfile.pitchHz}Hz) — ignores your voice.`
-                            : 'Record 6 seconds so Rocket only answers the interviewer.'}
+                            ? `Calibrated (~${workspace.voiceProfile.pitchHz}Hz). Voice filtering is active.`
+                            : 'Record 30 seconds to help filter your voice. Only voice measurements are saved on this device.'}
                         </p>
                       </div>
                       <button
                         type="button"
-                        disabled={enrolling}
                         onClick={handleVoiceEnrollment}
                         className="shrink-0 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
                       >
                         {enrolling
-                          ? `${enrollProgress}%`
+                          ? `Cancel · ${enrollProgress}%`
                           : workspace.voiceProfile
-                          ? 'Re-record'
-                          : 'Record 6s'}
+                          ? 'Re-record 30s'
+                          : 'Record 30s'}
                       </button>
                     </div>
                     {enrollMsg && (
-                      <p className="mt-2 text-[11px] font-medium text-emerald-700">
+                      <p role="status" className="mt-2 text-sm font-medium text-zinc-700">
                         {enrollMsg}
                       </p>
                     )}
